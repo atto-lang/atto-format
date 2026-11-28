@@ -5632,3 +5632,26 @@ mod same_name_pair_key_format_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod named_pair_spread_record_v2_tests {
+    use super::*;
+
+    #[test]
+    fn lexical_pair_key_rewrite_preserves_new_constructor_and_call_roles() {
+        for src in [
+            "foo(m2 := true, m1 := 5);\n",
+            "foo((m1 := 5));\n",
+            "foo(...(m1 := 5));\n",
+            "foo(...(:, m2 := true, m1 := 5));\n",
+            "foo(v = v := 5);\n",
+            "const r = (:, v := 5);\n",
+            "const r = .{v := 5};\n",
+            "const t = .(v := 5);\n",
+            "const r = (:);\n",
+            "const r = (:v);\n",
+        ] {
+            assert_eq!(canonicalize_same_name_pair_bindings(src), src);
+        }
+    }
+}
