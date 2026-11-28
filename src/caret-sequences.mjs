@@ -61,6 +61,18 @@ export function normalize_caret_sequence_spacing(source) {
       const start = i; i += charAt(i).length;
       while (wordTail(charAt(i))) i += charAt(i).length;
       const word = source.slice(start, i);
+      // Treat the conditional-return marker as one contiguous lexical unit.
+      // Do not reinterpret separated markers or attempt to format selectors.
+      if (word === 'return' && source[i] === '?' && previous !== '.' && previous !== '::') {
+        i += source[i+1] === '=' ? 2 : 1;
+        previous = source.slice(start, i);
+        if (previous === 'return?' && i < source.length &&
+            !/[\s;=?!}]/.test(source[i]) &&
+            !source.startsWith('//', i) && !source.startsWith('/*', i)) {
+          edits.push({at:i, text:' '});
+        }
+        continue;
+      }
       // seq! is a contiguous construct marker. Only normalize the
       // unambiguous delimited opener here; never join a separated bang
       // or rewrite an ordinary seq(...) function call.
@@ -78,6 +90,21 @@ export function normalize_caret_sequence_spacing(source) {
       continue;
     }
 
+    // Longest-match preservation: the question mark is part of the
+    // return marker, not its operand. Keep explicit selector syntax intact.
+    // Leave non-statement positions unchanged for the compiler to reject.
+    if (source.startsWith('^?', i)) {
+      const width = source.startsWith('^?=', i) ? 3 : 2;
+      const boundary = statementPosition();
+      previous = source.slice(i, i+width);
+      i += width;
+      if (boundary && width === 2 && i < source.length &&
+          !/[\s;=?!}]/.test(source[i]) &&
+          !source.startsWith('//', i) && !source.startsWith('/*', i)) {
+        edits.push({at:i, text:' '});
+      }
+      continue;
+    }
     if (source.startsWith('^^', i) || source.startsWith('^=', i)) {
       previous = source.slice(i, i+2); i += 2; continue;
     }
