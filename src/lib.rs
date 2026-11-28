@@ -12,6 +12,7 @@ mod keyword_blocks;
 mod match_switch;
 mod select;
 mod unused_imports;
+mod record_key_quotes;
 
 const INDENT: &str = "  ";
 
@@ -662,6 +663,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
     }
     let normalized = canonicalize_typeof_queries(&normalized)?;
     let normalized = canonicalize_hash_symbol_quotes(&normalized);
+    let normalized = record_key_quotes::normalize(&normalized);
     // Legacy/hand-formatted explicit callable headers may already split their
     // parameter list across physical lines. Reassemble only that narrow header
     // shape first so the canonical wrapping rule sees the entire parameter set.
