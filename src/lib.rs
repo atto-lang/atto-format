@@ -758,6 +758,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         content = canonicalize_conditional_line(&content, lex);
         content = canonicalize_forever_loop_line(&content, lex);
         content = canonicalize_rt_cooperate_line(&content, lex);
+        content = canonicalize_same_name_const_pair(&content, lex);
         // Generator declaration headers are preserved verbatim (apart from
         // indentation). The production backends currently admit disjoint
         // spellings: Java accepts `fnc gen*`, `async fnc gen*` and
@@ -3936,6 +3937,37 @@ struct WordSpan {
     end: usize,
 }
 
+/// Quote the static lexical key in the narrow, inferred declaration form
+/// `const name = name := value`. Do not treat a call argument, record field,
+/// typed declaration, or name-derived binding as this production. The RHS
+/// and its evaluation order are unchanged. Only plain ASCII identifiers
+/// are rewritten; unsupported spellings and comments between tokens stay
+/// untouched rather than guessing the compiler's lexical interpretation.
+fn canonicalize_same_name_const_pair(line: &str, initial: LexState) -> String {
+    if initial.block_comment > 0 || initial.quote.is_some() {
+        return line.to_owned();
+    }
+    let words = visible_word_spans(line, initial);
+    let [decl, binder, key, ..] = words.as_slice() else {
+        return line.to_owned();
+    };
+    let name = &line[binder.start..binder.end];
+    if &line[decl.start..decl.end] != "const"
+        || !plain_word_prefix(line, &words[..2])
+        || line[decl.end..binder.start].is_empty()
+        || line[binder.end..key.start].trim() != "="
+        || &line[key.start..key.end] != name
+        || !line[key.end..].trim_start().starts_with(":=")
+        || !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return line.to_owned();
+    }
+    let mut result = line.to_owned();
+    result.replace_range(key.start..key.end, &format!("\"{name}\""));
+    result
+}
+
 fn canonicalize_conditional_line(line: &str, initial: LexState) -> String {
     let words = visible_word_spans(line, initial);
     if words.is_empty() {
@@ -5526,5 +5558,60 @@ mod denote_header_v1_tests {
         assert!(formatted.contains("declare type Existing = int;"), "{formatted}");
         assert!(formatted.contains("// denote type Comment = int;"), "{formatted}");
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+}
+
+#[cfg(test)]
+mod same_name_pair_format_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_pair_key_rewrite_is_narrow_and_idempotent() {
+        for (src, expected) in [
+            ("const v = v := 5;", "const v = \"v\" := 5;"),
+            ("const key_2=key_2:=42;", "const key_2=\"key_2\":=42;"),
+            ("const v = v := v;", "const v = \"v\" := v;"),
+            ("const v = v := .{n=5};", "const v = \"v\" := .{n=5};"),
+            ("const v := 5;", "const v := 5;"),
+            ("const v = w := 5;", "const v = w := 5;"),
+            ("const v = \"v\" := 5;", "const v = \"v\" := 5;"),
+            ("const v = Pair.of(\"v\", 5);", "const v = Pair.of(\"v\", 5);"),
+            ("const Pair<int> v = v := 5;", "const Pair<int> v = v := 5;"),
+            ("foo(v = v := 5);", "foo(v = v := 5);"),
+            ("const v = (v := 5);", "const v = (v := 5);"),
+            ("const v = {v := 5};", "const v = {v := 5};"),
+            ("const v = v : = 5;", "const v = v : = 5;"),
+            ("const v = /* gap */ v := 5;", "const v = /* gap */ v := 5;"),
+            ("const v = v/* gap */:= 5;", "const v = v/* gap */:= 5;"),
+            ("// const v = v := 5;", "// const v = v := 5;"),
+            ("const msg = \"const v = v := 5;\";", "const msg = \"const v = v := 5;\";"),
+        ] {
+            let actual = canonicalize_same_name_const_pair(src, LexState::default());
+            assert_eq!(actual, expected, "{src}");
+            assert_eq!(canonicalize_same_name_const_pair(&actual, LexState::default()), actual);
+        }
+    }
+
+    #[test]
+    fn whole_formatter_preserves_context_and_rewrites_same_name_pair() {
+        let source = r#"fnc main(): int {
+const v = v := 5;
+const other = different := 8;
+const note = "const v = v := 5;";
+/* const v = v := 5; */
+foo(v = v := 5);
+return v.value;
+}"#;
+        let output = format_source(source).unwrap();
+        for expected in [
+            "const v = \"v\" := 5;",
+            "const other = different := 8;",
+            "const note = \"const v = v := 5;\";",
+            "/* const v = v := 5; */",
+            "foo(v = v := 5);",
+        ] {
+            assert!(output.contains(expected), "missing {expected}: {output}");
+        }
+        assert_eq!(format_source(&output).unwrap(), output);
     }
 }
