@@ -102,3 +102,43 @@ return ~tuple(40, 2);
     }
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }
+
+#[test]
+fn normalized_record_markers_and_capture_tokens_survive_round_trip() {
+    let source = r#"fnc example(): int {
+const name = "Alice";
+const age = 30;
+const a = (:, name: "Alice", age: 30);
+const b = (name: "Alice", age: 30);
+const c = (:, name = "Alice", age = 30);
+const d = (name = "Alice", age = 30);
+const e = (:, name, age);
+const f = (:, :name, :age);
+const g = (:);
+const h = (:age);
+const i = (:, inner: (:, age));
+log.info(age, {:age}, {:a, :age});
+return a.age;
+}
+"#;
+    let formatted = format_source(source).expect("Record forms should be formattable");
+    // Ignore spacing only: punctuation, field separators and grouping must
+    // not be silently inserted, deleted or rewritten by the formatter.
+    let compact: String = formatted.chars().filter(|c| !c.is_whitespace()).collect();
+    for fragment in [
+        "consta=(:,name:\"Alice\",age:30);",
+        "constb=(name:\"Alice\",age:30);",
+        "constc=(:,name=\"Alice\",age=30);",
+        "constd=(name=\"Alice\",age=30);",
+        "conste=(:,name,age);",
+        "constf=(:,:name,:age);",
+        "constg=(:);",
+        "consth=(:age);",
+        "consti=(:,inner:(:,age));",
+        "log.info(age,{:age},{:a,:age});",
+    ] {
+        assert!(compact.contains(fragment), "lost {fragment}: {formatted}");
+    }
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    assert!(is_formatted(&formatted).unwrap());
+}
