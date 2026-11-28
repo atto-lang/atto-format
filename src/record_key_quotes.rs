@@ -233,6 +233,33 @@ const text = ".{'key'=1}";
     }
 
     #[test]
+    fn computed_key_operands_are_opaque_to_label_quoting() {
+        let input = r#"const foo = "xyz";
+const Record a = .{`${foo}` = "bar", [foo] = "bar", ["literal"] = 1};
+const Record b = .{[choose("a", "b")] = .{"nested" = "value"}, "plain" = 2};
+const Record c = (:, "foo" = "bar");"#;
+        let expected = r#"const foo = "xyz";
+const Record a = .{`${foo}` = "bar", [foo] = "bar", ["literal"] = 1};
+const Record b = .{[choose("a", "b")] = .{`nested` = "value"}, `plain` = 2};
+const Record c = (:, 'foo' = "bar");"#;
+        assert_eq!(normalize(input), expected);
+        assert_eq!(normalize(expected), expected);
+    }
+
+    #[test]
+    fn computed_keys_whole_formatter_roundtrip() {
+        let source = r#"const foo = "xyz";
+const Record a = .{ `${foo}` = "bar" };
+const Record b = .{ [foo] = "bar" };
+const Record c = .{ ["literal"] = "bar", "it's" = "value" };"#;
+        let out = crate::format_source(source).unwrap();
+        assert!(out.contains("`${foo}`"), "{out}");
+        assert!(out.contains("[foo]"), "{out}");
+        assert!(out.contains("[\"literal\"]"), "{out}");
+        assert!(out.contains("`it's`"), "{out}");
+        assert_eq!(crate::format_source(&out).unwrap(), out);
+    }
+    #[test]
     fn whole_formatter_idempotence() {
         let src = r#"const Record r = (:,
     "foo" = "bar"
