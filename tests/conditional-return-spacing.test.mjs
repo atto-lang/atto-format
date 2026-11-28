@@ -8,11 +8,11 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 
 const cases = [
-  ['^?42;', '^?42;'],
+  ['^?42;', '^? 42;'],
   ['^? 42;', '^? 42;'],
   ['^?=[1,42] x;', '^?=[1,42] x;'],
   ['^?=42 x;', '^?=42 x;'],
-  ['return?42;', 'return?42;'],
+  ['return?42;', 'return? 42;'],
   ['return?=[true,false] x;', 'return?=[true,false] x;'],
   ['return?=42 x;', 'return?=42 x;'],
   ['^ ? 42;', '^ ? 42;'],
@@ -20,11 +20,11 @@ const cases = [
   ['return ? 42;', 'return ? 42;'],
   ['^/* comment */? 42;', '^/* comment */? 42;'],
   ['^?/* comment */42;', '^?/* comment */42;'],
-  ['const x = " ^?=42 return? "; ^?42; ^1;', 'const x = " ^?=42 return? "; ^?42; ^ 1;'],
-  ['/* ^? /* return? */ ^?= */ ^?42;', '/* ^? /* return? */ ^?= */ ^?42;'],
+  ['const x = " ^?=42 return? "; ^?42; ^1;', 'const x = " ^?=42 return? "; ^? 42; ^ 1;'],
+  ['/* ^? /* return? */ ^?= */ ^?42;', '/* ^? /* return? */ ^?= */ ^? 42;'],
   ['const x = a^^b; ^? x;', 'const x = a^^b; ^? x;'],
-  ['const x = opt?; ^?x;', 'const x = opt?; ^?x;'],
-  ['const x = obj.return?(); ^?42;', 'const x = obj.return?(); ^?42;'],
+  ['const x = opt?; ^?x;', 'const x = opt?; ^? x;'],
+  ['const x = obj.return?(); ^?42;', 'const x = obj.return?(); ^? 42;'],
   ['const x = pkg::return?(); ^?42;', 'const x = pkg::return?(); ^?42;'],
   ['const x = myreturn?(); ^?42;', 'const x = myreturn?(); ^?42;'],
   ['const x = 1; ^?; ^42;', 'const x = 1; ^?; ^ 42;'],
@@ -48,11 +48,11 @@ test('real compiler verifies formatted conditional-return guests', {skip:!proces
       return await readFile(out);
     } finally {await rm(dir,{recursive:true,force:true});}
   };
-  for(const body of ['^?0; ^?42; ^1;', 'return?0; return?42; ^1;', '^?=[1,42] 42; ^1;', 'return?=42 42; ^1;']){
+  for(const body of ['^?0; ^?42; return 1;', 'return?0; return?42; return 1;', '^?=[1,42] 42; return 1;', 'return?=42 42; return 1;']){
     const source='pub fnc main(): int { '+body+' }';
     const result=await normalize_verified_caret_sequences(source,compile);
     assert.equal(result.guest_sha256_same,true);
-    assert.equal(result.changed,true);
+    assert.equal(result.changed,!body.includes('?='));
     assert.equal(format(result.formatted),result.formatted);
     const {instance}=await WebAssembly.instantiate(await compile(result.formatted),{atto:{
       print_i64(){throw Error('unexpected output')},print_str(){throw Error('unexpected output')},

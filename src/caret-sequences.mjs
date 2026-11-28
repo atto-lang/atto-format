@@ -66,6 +66,11 @@ export function normalize_caret_sequence_spacing(source) {
       if (word === 'return' && source[i] === '?' && previous !== '.' && previous !== '::') {
         i += source[i+1] === '=' ? 2 : 1;
         previous = source.slice(start, i);
+        if (previous === 'return?' && i < source.length &&
+            !/[\s;=?!}]/.test(source[i]) &&
+            !source.startsWith('//', i) && !source.startsWith('/*', i)) {
+          edits.push({at:i, text:' '});
+        }
         continue;
       }
       // seq! is a contiguous construct marker. Only normalize the
@@ -90,8 +95,14 @@ export function normalize_caret_sequence_spacing(source) {
     // Leave non-statement positions unchanged for the compiler to reject.
     if (source.startsWith('^?', i)) {
       const width = source.startsWith('^?=', i) ? 3 : 2;
+      const boundary = statementPosition();
       previous = source.slice(i, i+width);
       i += width;
+      if (boundary && width === 2 && i < source.length &&
+          !/[\s;=?!}]/.test(source[i]) &&
+          !source.startsWith('//', i) && !source.startsWith('/*', i)) {
+        edits.push({at:i, text:' '});
+      }
       continue;
     }
     if (source.startsWith('^^', i) || source.startsWith('^=', i)) {
