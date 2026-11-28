@@ -114,6 +114,65 @@ struct LexState {
     escape: bool,
 }
 
+/// Canonicalize the conservative same-name Pair binding slice. Do not
+/// rewrite declaration sugar, named arguments, Record fields, or arbitrary
+/// expression syntax in this lexical pass. Richer initializer forms need
+/// an authenticated parser/AST round trip.
+fn canonicalize_same_name_pair_bindings(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut state = LexState::default();
+    for line in source.split_inclusive('\n') {
+        let initial = state;
+        scan_visible(line, &mut state);
+        if initial.block_comment != 0 || initial.quote.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        let words = visible_word_spans(line, initial);
+        let replacement = (|| {
+            let keyword = words.first()?;
+            let binder = words.get(1)?;
+            let key = words.get(2)?;
+            if !line[..keyword.start].trim().is_empty()
+                || !matches!(&line[keyword.start..keyword.end], "const" | "val" | "let")
+                || line[keyword.end..binder.start].is_empty()
+                || !line[keyword.end..binder.start].trim().is_empty()
+                || line[binder.end..key.start].trim() != "="
+            {
+                return None;
+            }
+            let name = &line[binder.start..binder.end];
+            if name != &line[key.start..key.end]
+                || !name.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return None;
+            }
+            let rhs = line[key.end..].trim_start().strip_prefix(":=")?;
+            let (payload, tail) = rhs.split_once(';')?;
+            let payload = payload.trim();
+            // The initial implementation admits a complete decimal literal
+            // only, without guessing the precedence of a compound RHS.
+            if payload.is_empty() || !payload.bytes().all(|b| b.is_ascii_digit())
+                || !(tail.trim().is_empty() || tail.trim_start().starts_with("//"))
+            {
+                return None;
+            }
+            Some((key.start, key.end))
+        })();
+        if let Some((start, end)) = replacement {
+            out.push_str(&line[..start]);
+            out.push('"');
+            out.push_str(&line[start..end]);
+            out.push('"');
+            out.push_str(&line[end..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Normalize visible binding queries without changing comments or literals.
 fn canonicalize_typeof_queries(source: &str) -> Result<String, FormatError> {
     let mut out = String::with_capacity(source.len());
@@ -660,6 +719,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             "bare CR line terminator is ambiguous (comment boundaries differ between the compilers and the spec); convert the file to LF or CRLF first",
         ));
     }
+    let normalized = canonicalize_same_name_pair_bindings(&normalized);
     let normalized = canonicalize_typeof_queries(&normalized)?;
     let normalized = canonicalize_hash_symbol_quotes(&normalized);
     // Legacy/hand-formatted explicit callable headers may already split their
@@ -5526,5 +5586,72 @@ mod denote_header_v1_tests {
         assert!(formatted.contains("declare type Existing = int;"), "{formatted}");
         assert!(formatted.contains("// denote type Comment = int;"), "{formatted}");
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+}
+
+#[cfg(test)]
+mod same_name_pair_key_format_tests {
+    use super::*;
+
+    #[test]
+    fn same_name_initializer_quotes_key_and_is_idempotent() {
+        for (src, expected) in [
+            ("const v = v := 5;\n", "const v = \"v\" := 5;\n"),
+            ("  val key=key:=42; // keep\n", "  val key=\"key\":=42; // keep\n"),
+            ("let _x = _x := 0;\n", "let _x = \"_x\" := 0;\n"),
+        ] {
+            let actual = canonicalize_same_name_pair_bindings(src);
+            assert_eq!(actual, expected);
+            assert_eq!(canonicalize_same_name_pair_bindings(&actual), actual);
+        }
+        let formatted = format_source("const v = v := 5;\n").unwrap();
+        assert_eq!(formatted.trim(), "const v = \"v\" := 5;");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn pair_rewrite_preserves_nonmatching_and_opaque_contexts() {
+        for src in [
+            "const v := 5;\n",
+            "const v = other := 5;\n",
+            "const v = \"v\" := 5;\n",
+            "const v = Pair.of(\"v\", 5);\n",
+            "foo(v := 5);\n",
+            "foo(v = 5);\n",
+            "const r = (v = 5);\n",
+            "const v = v : = 5;\n",
+            "const v = v := 5 := 6;\n",
+            "const v = v := compute();\n",
+            "const v = v := 5; another();\n",
+            "const v = /* key */ v := 5;\n",
+            "// const v = v := 5;\n",
+            "/*\nconst v = v := 5;\n*/\n",
+            "const s = \"const v = v := 5;\";\n",
+        ] {
+            assert_eq!(canonicalize_same_name_pair_bindings(src), src);
+        }
+    }
+}
+
+#[cfg(test)]
+mod named_pair_spread_record_v2_tests {
+    use super::*;
+
+    #[test]
+    fn lexical_pair_key_rewrite_preserves_new_constructor_and_call_roles() {
+        for src in [
+            "foo(m2 := true, m1 := 5);\n",
+            "foo((m1 := 5));\n",
+            "foo(...(m1 := 5));\n",
+            "foo(...(:, m2 := true, m1 := 5));\n",
+            "foo(v = v := 5);\n",
+            "const r = (:, v := 5);\n",
+            "const r = .{v := 5};\n",
+            "const t = .(v := 5);\n",
+            "const r = (:);\n",
+            "const r = (:v);\n",
+        ] {
+            assert_eq!(canonicalize_same_name_pair_bindings(src), src);
+        }
     }
 }
