@@ -10,7 +10,7 @@ fn preserves_optional_effect_annotations_for_fncs_and_methods() {
 }
 
 define class Worker as {
-  method handle() -> void raises(Error) {
+  mtd handle() -> void raises(Error) {
     raise new Error();
   }
   static fnc shutdown() -> void panics(Error) {
