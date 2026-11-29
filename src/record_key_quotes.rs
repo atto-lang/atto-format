@@ -164,8 +164,12 @@ pub(super) fn normalize(s: &str) -> String {
                 let dotted = i > 0 && word(i-1) == "." && ts[i-1].end == t.start
                     && !(i > 1 && word(i-2) == "." && ts[i-2].end == ts[i-1].start);
                 let bar = word(i+1) == "|" && word(i+2) != "|";
-                stack.push(Frame { close: '}', target: (dotted || bar).then_some('`'), item: true });
-                if bar { i += 1; }
+                // Only the complete leading colon marker commits this brace
+                // domain; an ordinary :name capture is not the marker.
+                let marked = !dotted && word(i+1) == ":" && word(i+2) == ",";
+                stack.push(Frame { close: '}', target: (dotted || bar || marked).then_some('`'), item: true });
+                if marked { i += 2; }
+                else if bar { i += 1; }
             }
             "[" => stack.push(Frame { close: ']', target: None, item: true }),
             ")" | "}" | "]" => {
@@ -259,6 +263,51 @@ const Record c = .{ ["literal"] = "bar", "it's" = "value" };"#;
         assert!(out.contains("`it's`"), "{out}");
         assert_eq!(crate::format_source(&out).unwrap(), out);
     }
+    #[test]
+    fn brace_colon_marker_preserves_record_domain_and_roles() {
+        let input = r#"const a = {:};
+const b = {};
+const c = {:, "first-name" = "Alice", name, :age,};
+const d = {:, "outer" = {:, "inner" = 42}, [key] = "value"};
+const e = {:name, "literal"=42};
+const f = {:, "${key}" = 1, `${key}` = 2, "pair" := 3};
+const m = {"key" => 1};
+const n = {"key": 1};"#;
+        let expected = r#"const a = {:};
+const b = {};
+const c = {:, `first-name` = "Alice", name, :age,};
+const d = {:, `outer` = {:, `inner` = 42}, [key] = "value"};
+const e = {:name, "literal"=42};
+const f = {:, `\${key}` = 1, `${key}` = 2, "pair" := 3};
+const m = {"key" => 1};
+const n = {"key": 1};"#;
+        assert_eq!(normalize(input), expected);
+        assert_eq!(normalize(expected), expected);
+    }
+
+    #[test]
+    fn brace_colon_whole_formatter_preserves_marker_and_is_idempotent() {
+        let source = r#"const name = "Alice";
+const age = 22;
+const empty = {:};
+const map = {};
+const r = {:,
+    name,
+    :age,
+    "first-name" = name,
+};"#;
+        let out = crate::format_source(source).unwrap();
+        assert_eq!(crate::format_source(&out).unwrap(), out);
+        // Inspect tokens rather than requiring a particular whitespace layout.
+        let ts = tokens(&out).unwrap();
+        let words: Vec<_> = ts.iter().map(|t| &out[t.start..t.end]).collect();
+        assert!(words.windows(3).any(|w| w == ["{", ":", "}"]), "{out}");
+        assert!(words.windows(2).any(|w| w == ["{", "}"]), "{out}");
+        assert!(words.windows(3).any(|w| w == ["{", ":", ","]), "{out}");
+        assert!(words.windows(2).any(|w| w == [":", "age"]), "{out}");
+        assert!(words.contains(&"`first-name`"), "{out}");
+    }
+
     #[test]
     fn whole_formatter_idempotence() {
         let src = r#"const Record r = (:,
