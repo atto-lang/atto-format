@@ -84,3 +84,78 @@ fn lambda_like_text_inside_string_or_comment_is_not_rewritten() {
     assert!(out.contains("// -> { } || { } { ->"));
     assert!(out.contains(r#""-> { } || { } { ->""#));
 }
+
+
+#[test]
+fn preserve_all_five_explicit_result_annotations() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    const a = |int x| : int -> x + 1;
+    const b = |int x| => int -> x + 1;
+    const c = |int x| -> <int> x + 1;
+    const d = |int x| -> (int) x + 1;
+    const e = |int x| -> int {
+        return x + 1;
+    };
+    return 42;
+}
+"#);
+    for marker in [
+        "const a = |int x| : int -> x + 1;",
+        "const b = |int x| => int -> x + 1;",
+        "const c = |int x| -> <int> x + 1;",
+        "const d = |int x| -> (int) x + 1;",
+        "const e = |int x| -> int {",
+    ] {
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+    }
+}
+
+#[test]
+fn preserve_parenthesized_annotation_and_grouping_boundaries() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    const a = -> (int) 42;
+    const b = -> (String) "foo";
+    const c = -> (int) {
+        return 42;
+    };
+    val d = -> (x + y);
+    val e = -> (factory)(42);
+    val f = -> (x) + 1;
+    val g = -> (items)[0];
+    val h = -> (item).value;
+    const j = -> <int> -42;
+    return 42;
+}
+"#);
+    for marker in [
+        "-> (int) 42;",
+        r#"-> (String) "foo";"#,
+        "-> (int) {",
+        "-> (x + y);",
+        "-> (factory)(42);",
+        "-> (x) + 1;",
+        "-> (items)[0];",
+        "-> (item).value;",
+        "-> <int> -42;",
+    ] {
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+    }
+}
+
+#[test]
+fn preserve_typed_imperative_and_returnof_syntax() {
+    let out = fixed_point(r#"denote type R = ReturnOf<xyz>;
+pub fnc main(): int {
+    val a = -> (void) do if true then
+        return;
+    fi;
+    val b = -> <void> do if true then
+        return;
+    fi;
+    return 42;
+}
+"#);
+    for marker in ["denote type R = ReturnOf<xyz>;", "-> (void) do if true then", "-> <void> do if true then"] {
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+    }
+}
