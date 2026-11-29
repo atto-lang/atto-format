@@ -84,3 +84,64 @@ fn lambda_like_text_inside_string_or_comment_is_not_rewritten() {
     assert!(out.contains("// -> { } || { } { ->"));
     assert!(out.contains(r#""-> { } || { } { ->""#));
 }
+
+#[test]
+fn preserve_all_five_explicit_result_annotation_styles() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    const a = |int x| : int -> x + 1;
+    const b = |int x| => int -> x + 1;
+    const c = |int x| -> <int> x + 1;
+    const d = |int x| -> (int) x + 1;
+    const e = |int x| -> int {
+        return x + 1;
+    };
+    const f = -> (int) 42;
+    const g = -> <int> 42;
+    const h = -> (int) {
+        return 42;
+    };
+    return 42;
+}
+"#);
+    for marker in [
+        "|int x| : int -> x + 1",
+        "|int x| => int -> x + 1",
+        "|int x| -> <int> x + 1",
+        "|int x| -> (int) x + 1",
+        "|int x| -> int {",
+        "-> (int) 42",
+        "-> <int> 42",
+        "-> (int) {",
+    ] {
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+    }
+}
+
+#[test]
+fn preserve_grouping_and_nested_callable_type_queries() {
+    let out = fixed_point(r#"denote type F = ((). -> String);
+denote type R = ReturnOf<F>;
+pub fnc main(): int {
+    val a = -> (x + y);
+    val b = -> (factory)(42);
+    val c = -> (x) + 1;
+    val d = -> (items)[0];
+    val e = -> (item).value;
+    val f = -> <Option<Option<int>>> Some(Some(42));
+    val g = -> <(). -> int> (-> 42);
+    return 42;
+}
+"#);
+    for marker in [
+        "ReturnOf<F>",
+        "-> (x + y)",
+        "-> (factory)(42)",
+        "-> (x) + 1",
+        "-> (items)[0]",
+        "-> (item).value",
+        "-> <Option<Option<int>>>",
+        "-> <(). -> int>",
+    ] {
+        assert!(out.contains(marker), "missing {marker:?} in {out}");
+    }
+}
