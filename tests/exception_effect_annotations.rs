@@ -65,3 +65,10 @@ fn preserves_supplied_clause_order_and_never_invents_annotations() {
     assert!(formatted.contains("fnc g() -> void {"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }
+
+#[test]
+fn obsolete_method_introducer_with_effects_is_still_rejected() {
+    let source = "define class Worker as {\n  method handle() -> void raises(Error) {\n    raise new Error();\n  }\n}\n";
+    let error = format_source(source).unwrap_err();
+    assert!(error.message().contains("obsolete method introducer"));
+}
