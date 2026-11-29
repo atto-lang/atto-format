@@ -24,6 +24,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git rev-parse HEAD HEAD^{tree}
           cargo test --locked --lib record_key_quotes -- --nocapture | tee /tmp/record-key-quotes.log
-          grep -E '^test result: ok\. 6 passed; 0 failed; 0 ignored;' /tmp/record-key-quotes.log
+          grep -E '^test result: ok\. 8 passed; 0 failed; 0 ignored;' /tmp/record-key-quotes.log
+          grep -F 'test record_key_quotes::tests::brace_colon_marker_preserves_record_domain_and_roles ... ok' /tmp/record-key-quotes.log
+          grep -F 'test record_key_quotes::tests::brace_colon_whole_formatter_preserves_marker_and_is_idempotent ... ok' /tmp/record-key-quotes.log
       - name: Execute entire formatter test suite
         run: cargo test --locked
