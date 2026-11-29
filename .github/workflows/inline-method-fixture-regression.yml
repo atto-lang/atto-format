@@ -1,0 +1,28 @@
+name: Positive fixture and retired method marker regression
+on:
+  pull_request:
+    paths:
+      - 'tests/fixture_properties.rs'
+      - 'tests/fixtures/inline-legacy-prefixes.atto'
+      - '.github/workflows/inline-method-fixture-regression.yml'
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact source and full property fixture test
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git rev-parse HEAD HEAD^{tree}
+          cargo test --locked --test fixture_properties
+      - name: Full formatter regression
+        run: cargo test --locked
