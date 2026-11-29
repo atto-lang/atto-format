@@ -171,7 +171,12 @@ fn compact_do_loop_headers_trait_compat_order_and_bare_actor_headers() {
     let out = fmt("fnc f(): int {\nwhile x do y(); done\nreturn 1;\n}\n");
     assert!(out.contains("  while x do y(); done\n"), "{out}");
     let out = fmt("pub define trait Scored as\nfnc score() => int;\nend\n");
-    assert!(out.contains("\n  fnc score() => int;\nend"), "{out}");
+    // Merged #96 canonicalizes nominal instance method fnc prefixes.
+    assert!(out.contains("\n  score() => int;\nend"), "{out}");
+    assert!(!out.contains("fnc score"), "{out}");
+    assert_eq!(out, fmt("pub define trait Scored as\nscore() => int;\nend\n"));
+    let explicit = fmt("pub define trait Scored as\nmtd score() => int;\nend\n");
+    assert!(explicit.contains("\n  mtd score() => int;\nend"), "{explicit}");
     let out = fmt("pub actor Echo\nreceive(int m): void {\nself.end();\nreturn;\n}\nend\n");
     assert!(
         out.contains("  receive(int m): void {\n    self.end();"),
