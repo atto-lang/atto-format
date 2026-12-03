@@ -159,3 +159,76 @@ pub fnc main(): int {
         assert!(out.contains(marker), "missing {marker:?} in {out}");
     }
 }
+
+
+// atto-spec#458: syntax preservation only, not guest admission.
+#[test]
+fn preserve_unified_result_clauses() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    val a = |int x| (: int) -> x + 1;
+    val b = |x: int| (=> int) -> x + 1;
+    val c = || (: int) -> 42;
+    val d = || (=> int) -> {
+        return 42;
+    };
+    val e = |int x| -> x + 1 as <int>;
+    val f = |int x| -> [x, x * 2] as <List<int>>;
+    val g = |int x| (: Result<List<int>, Error>) -> Ok([x]);
+    val h = |int x| (: int) -> (x as <int>) + 1;
+    val i = |int x| -> {
+        return x + 1;
+    } as <int>;
+    return 42;
+}
+"#);
+    // Whitespace layout can change, but not annotation spelling or placement.
+    let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+    for marker in [
+        "|intx|(:int)->x+1;",
+        "|x:int|(=>int)->x+1;",
+        "||(:int)->42;",
+        "||(=>int)->{return42;};",
+        "|intx|->x+1as<int>;",
+        "|intx|->[x,x*2]as<List<int>>;",
+        "|intx|(:Result<List<int>,Error>)->Ok([x]);",
+        "|intx|(:int)->(xas<int>)+1;",
+        "|intx|->{returnx+1;}as<int>;",
+    ] {
+        assert!(compact.contains(marker), "missing {marker:?} in {out}");
+    }
+    assert!(!out.contains("= >"), "split fat arrow: {out}");
+    assert!(!out.contains("- >"), "split body arrow: {out}");
+}
+
+#[test]
+fn preserve_result_arm_and_near_miss_boundaries() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    val r = (:);
+    val s = (:v);
+    val u = (.);
+    val t = (||);
+    val b = false || true;
+    val c = a < b;
+    val d = -> (factory)(42);
+    val e = -> (items)[0];
+    val z = match 1 over
+        on _ as n when n > 0 (: int) -> n,
+        on _ (=> int) -> 0,
+    end;
+    val text = "(: int) (=> int) as <int>";
+    // (: int) (=> int) as <int>
+    return 42;
+}
+"#);
+    let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+    for marker in [
+        "valr=(:);", "vals=(:v);", "valu=(.);", "valt=(||);",
+        "valb=false||true;", "valc=a<b;", "vald=->(factory)(42);",
+        "vale=->(items)[0];", "on_asnwhenn>0(:int)->n,",
+        "on_(=>int)->0,",
+    ] {
+        assert!(compact.contains(marker), "missing {marker:?} in {out}");
+    }
+    assert!(out.contains(r#""(: int) (=> int) as <int>""#));
+    assert!(out.contains("// (: int) (=> int) as <int>"));
+}
