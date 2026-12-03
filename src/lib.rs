@@ -4257,8 +4257,34 @@ fn visible_word_spans(line: &str, initial: LexState) -> Vec<WordSpan> {
 
 fn opens_conditional_block(line: &str) -> bool {
     let t = line.trim_end();
-    (starts_word(t.trim_start(), "if")
-        || t.trim_start().strip_prefix("do ").is_some_and(|rest| starts_word(rest.trim_start(), "if")))
+    let is_conditional_head = |head: &str| {
+        starts_word(head.trim_start(), "if")
+            || head.trim_start().strip_prefix("do ")
+                .is_some_and(|rest| starts_word(rest.trim_start(), "if"))
+    };
+    // A typed lambda or value arm can introduce a keyword-delimited body
+    // after its slim arrow. The structural line has already been stripped
+    // of comment/literal contents. Only a balanced annotation followed by
+    // an explicit 'do if' starts a keyword block here.
+    let typed_body = t.rsplit_once("->").is_some_and(|(_, suffix)| {
+        let suffix = suffix.trim_start();
+        let Some(open) = suffix.chars().next() else { return false; };
+        let close = match open { '<' => '>', '(' => ')', _ => return false };
+        let mut depth = 0usize;
+        for (i, ch) in suffix.char_indices() {
+            if ch == open { depth += 1; }
+            else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    let body = suffix[i + ch.len_utf8()..].trim_start();
+                    return body.strip_prefix("do ")
+                        .is_some_and(|rest| starts_word(rest.trim_start(), "if"));
+                }
+            }
+        }
+        false
+    });
+    (is_conditional_head(t) || typed_body)
         && (t.ends_with(" then")
             || t.ends_with("; then")
             || t.ends_with(" do")
