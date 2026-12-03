@@ -232,3 +232,39 @@ fn preserve_result_arm_and_near_miss_boundaries() {
     assert!(out.contains(r#""(: int) (=> int) as <int>""#));
     assert!(out.contains("// (: int) (=> int) as <int>"));
 }
+
+
+// atto-spec#458: owner-approved leading result spellings.
+#[test]
+fn preserve_leading_lambda_result_types() {
+    let out = fixed_point(r#"pub fnc main(): int {
+    const a = <int> |int x| -> x * 2;
+    const b = int • |int x| -> x * 2;
+    val c = <List<int>> |x: int| -> [x, x * 2];
+    val d = List<int> • |x: int| -> [x, x * 2];
+    val e = <int> || -> 42;
+    val f = int • || -> { return 42; };
+    val cmp = 1 < 2;
+    val disjunction = false || true;
+    val text = "<int> |int x| -> x * 2; int • |int x|";
+    // int • |int x| -> x * 2
+    return 42;
+}
+"#);
+    let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+    for marker in [
+        "consta=<int>|intx|->x*2;",
+        "constb=int•|intx|->x*2;",
+        "valc=<List<int>>|x:int|->[x,x*2];",
+        "vald=List<int>•|x:int|->[x,x*2];",
+        "vale=<int>||->42;",
+        "valf=int•||->{return42;};",
+        "valcmp=1<2;",
+        "valdisjunction=false||true;",
+    ] {
+        assert!(compact.contains(marker), "missing {marker:?} in {out}");
+    }
+    assert!(out.contains(r#""<int> |int x| -> x * 2; int • |int x|""#));
+    assert!(out.contains("// int • |int x| -> x * 2"));
+    assert!(!out.contains("- >"), "split body arrow: {out}");
+}
