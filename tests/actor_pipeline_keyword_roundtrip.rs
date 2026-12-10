@@ -86,7 +86,7 @@ fn bang_pipeline_and_stop_aliases_preserve_original_source_spelling() {
   val forward = spawn Reader() pipe! spawn Transform() pipe spawn Sink();
   val reverse = spawn Sink() rpipe! spawn Transform() rpipe spawn Reader();
   val actor_ref = spawn Worker();
-  actor_ref.stop!();
+  actor_ref.stop! ();
   actor_ref.stop();
   return 0;
 }
@@ -97,11 +97,18 @@ fn bang_pipeline_and_stop_aliases_preserve_original_source_spelling() {
     for text in [
         "spawn Reader() pipe! spawn Transform() pipe spawn Sink();",
         "spawn Sink() rpipe! spawn Transform() rpipe spawn Reader();",
-        "actor_ref.stop!();",
+        "actor_ref.stop! ();",
         "actor_ref.stop();",
     ] {
         assert!(formatted.contains(text), "changed alias spelling {text}: {formatted}");
     }
+}
+
+#[test]
+fn compact_stop_bang_is_rejected_under_current_whitespace_contract() {
+    let input = "pub fnc main(): int {\n  val worker = spawn Worker();\n  worker.stop!();\n  return 0;\n}\n";
+    let error = format_source(input).expect_err("compact bang keyword must not be repaired");
+    assert!(error.message().contains("E_BANG_KEYWORD_WHITESPACE"), "{error}");
 }
 
 #[test]
