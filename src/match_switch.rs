@@ -13,8 +13,8 @@ enum Kind {
 
 fn arm_starts(kind: Kind, text: &str) -> bool {
     match kind {
-        Kind::Switch => matches!(text, "case" | "default" | "_"),
-        Kind::Match => matches!(text, "on" | "default"),
+        Kind::Switch => matches!(text, "case" | "on" | "in" | "is" | "default" | "_"),
+        Kind::Match => matches!(text, "on" | "in" | "is" | "default"),
     }
 }
 
@@ -29,7 +29,7 @@ fn outer_open(tokens: &[Token<'_>], at: usize, kind: Kind) -> Option<usize> {
             // *before* any outer '{'. Its arm's own body brace must never
             // be mistaken for a switch/match block opener.
             "case" | "default" | "_" if parens == 0 && matches!(kind, Kind::Switch) => return None,
-            "on" | "default" if parens == 0 && saw_over && matches!(kind, Kind::Match) => {
+            "on" | "in" | "is" | "default" if parens == 0 && saw_over => {
                 return None;
             }
             "over" if parens == 0 => saw_over = true,
@@ -62,6 +62,14 @@ pub(crate) fn normalize(source: &str) -> String {
         if i > 0 && lexed[i - 1].text == "." {
             continue;
         }
+        // Pipeline value-match arms may be arbitrary expressions, including
+        // nested blocks. The legacy block-arm separator normalizer cannot
+        // safely identify all of those boundaries, so preserve their tokens.
+        if matches!(kind, Kind::Match) && i >= 2
+            && lexed[i - 2].text == "|" && lexed[i - 1].text == ">"
+            && lexed[i - 2].end == lexed[i - 1].start {
+            continue;
+        }
         let Some(open) = outer_open(&lexed, i, kind) else {
             continue;
         };
@@ -88,6 +96,20 @@ pub(crate) fn normalize(source: &str) -> String {
                     ")" => parens = parens.saturating_sub(1),
                     "[" => brackets += 1,
                     "]" => brackets = brackets.saturating_sub(1),
+                    "-" if parens == 0 && brackets == 0
+                        && body + 1 < close && lexed[body + 1].text == ">"
+                        && lexed[body].end == lexed[body + 1].start =>
+                    {
+                        // The next token must be an actual block body.
+                        // Never skip a value expression in search of a later
+                        // arm's brace and accidentally consume its separator.
+                        if body + 2 >= close || lexed[body + 2].text != "{" {
+                            body = close;
+                            break;
+                        }
+                        body += 2;
+                        break;
+                    }
                     "{" if parens == 0 && brackets == 0 => {
                         // The first brace in 'on Foo as {v} -> { ... }'
                         // is a *record pattern*, not an executable block.
@@ -124,6 +146,19 @@ pub(crate) fn normalize(source: &str) -> String {
             };
             break_after(source, lexed[body].end, &mut edits);
             break_before(source, lexed[end].start, &mut edits);
+            // Canonicalize only an identified block-arm introducer; never
+            // remove 'on' across comments or from ordinary value patterns.
+            if matches!(kind, Kind::Match)
+                && lexed[arm].text == "on"
+                && arm + 1 < body
+                && lexed[arm + 1].text == "is"
+                && source[lexed[arm].end..lexed[arm + 1].start]
+                    .chars().all(|c| c == ' ' || c == '\t')
+            {
+                for pos in lexed[arm].start..lexed[arm + 1].start {
+                    removed.insert(pos);
+                }
+            }
             // Rewrite only verified catch-all arm heads, never tuple discards.
             let start = arm;
             if matches!(kind, Kind::Switch) && lexed[start].text == "_" {
@@ -182,6 +217,62 @@ pub(crate) fn normalize(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize;
+
+    #[test]
+    fn preserves_pipeline_match_outer_delimiters_and_mixed_arm_commas() {
+        let braced = "return result |> match<int> over { on Ok(v) -> v, on Err(e) -> { return 42; }, } |> increment;";
+        let ended = "return result |> match over on Ok(v) -> v, on Err(e) -> 42, end |> increment;";
+        assert_eq!(normalize(braced), braced);
+        assert_eq!(normalize(ended), ended);
+        for source in [
+            "fnc f(int n): int {\n    return n\n        |> match over\n            on 1 -> 42,\n            default -> 0,\n        end |> increment;\n}\n",
+            "fnc f(int n): int {\n    return n\n        |> match over {\n            on 1 -> 42,\n            default -> 0,\n        } |> increment;\n}\n"
+        ] {
+            let formatted = crate::format_source(source).expect("pipeline match formatting");
+            assert!(formatted.contains("match over"));
+            assert!(formatted.contains("on 1 -> 42,"));
+            assert!(formatted.contains("default -> 0,"));
+            assert_eq!(crate::format_source(&formatted).unwrap(), formatted);
+            if source.contains("over {") {
+                assert!(formatted.contains("over {"));
+                assert!(formatted.contains("} |> increment"));
+            } else {
+                assert!(formatted.contains("end |> increment"));
+            }
+        }
+    }
+
+    #[test]
+    fn canonicalizes_type_test_block_arms_without_removing_other_on_tokens() {
+        let input = "match v over { on 42 -> { return 100; } on is int -> { return -20; } on _ -> { return 0; } }";
+        let output = normalize(input);
+        assert!(output.contains("is int ->"));
+        assert!(!output.contains("on is int"));
+        assert!(output.contains("on 42 ->"));
+        assert!(output.contains("on _ ->"));
+        assert_eq!(normalize(&output), output);
+        let commented = "match v over { on /* keep */ is int -> { return 1; } }";
+        assert!(normalize(commented).contains("on /* keep */ is int"));
+        let ended = "match v over is int -> { return 1; } end";
+        assert_eq!(normalize(ended), ended);
+    }
+
+    #[test]
+    fn membership_arms_preserve_list_commas_and_type_lists() {
+        let source = "match v over { in [1, 2, 3] -> { return 1; }, is in [int, bool] -> { return 2; }, on _ -> { return 0; } }";
+        let formatted = normalize(source);
+        assert!(formatted.contains("in [1, 2, 3] ->"));
+        assert!(formatted.contains("is in [int, bool] ->"));
+        assert!(formatted.contains("on _ ->"));
+        assert_eq!(normalize(&formatted), formatted);
+        let legacy = "match v over in [1, 2] -> { return 42; } on _ -> { return 0; } end";
+        assert_eq!(normalize(legacy), legacy);
+        let mixed = "match v over { in [1, 2] -> 42, is in [int, bool] -> { return 1; }, on _ -> 0 }";
+        let preserved = normalize(mixed);
+        assert!(preserved.contains("in [1, 2] -> 42,"));
+        assert!(preserved.contains("is in [int, bool] -> { return 1; },"));
+        assert_eq!(normalize(&preserved), preserved);
+    }
 
     #[test]
     fn strips_only_arm_separators_not_case_alternatives() {

@@ -80,8 +80,7 @@ fn top_level_suspend_spelling_and_colon_are_kept() {
     assert!(out.starts_with("suspends fnc spin() -> void {"), "{out}");
 }
 
-// Java parseIf: brace form "still obeys the universal invariant: every if
-// closes with fi". 28 LLVM fixtures use `} fi`, previously all rejected.
+// Legacy LLVM fixtures use `} fi`; canonical brace forms are self-delimiting.
 #[test]
 fn brace_form_conditionals_close_with_same_line_fi() {
     let out = fmt("fnc f(): int {\nif (x eq 1) { return 1; } fi\nreturn 0;\n}\n");
@@ -98,8 +97,10 @@ fn brace_form_conditionals_close_with_same_line_fi() {
         "{out}"
     );
 
-    // `fi` remains mandatory, and a stray `} fi` is still rejected.
-    assert!(format_source("fnc f(): int {\nif x {\nreturn 1;\n}\nreturn 0;\n}\n").is_err());
+    // Canonical no-fi must round-trip; a stray `} fi` remains rejected.
+    let canonical = fmt("fnc f(): int {\nif x {\nreturn 1;\n}\nreturn 0;\n}\n");
+    assert!(canonical.contains("  }\n  return 0;"), "{canonical}");
+    assert_eq!(format_source(&canonical).unwrap(), canonical);
     assert!(format_source("fnc f(): int {\nif x then\nreturn 1;\n} fi\n}\n").is_err());
 }
 
@@ -170,7 +171,12 @@ fn compact_do_loop_headers_trait_compat_order_and_bare_actor_headers() {
     let out = fmt("fnc f(): int {\nwhile x do y(); done\nreturn 1;\n}\n");
     assert!(out.contains("  while x do y(); done\n"), "{out}");
     let out = fmt("pub define trait Scored as\nfnc score() => int;\nend\n");
-    assert!(out.contains("\n  fnc score() => int;\nend"), "{out}");
+    // Merged #96 canonicalizes nominal instance method fnc prefixes.
+    assert!(out.contains("\n  score() => int;\nend"), "{out}");
+    assert!(!out.contains("fnc score"), "{out}");
+    assert_eq!(out, fmt("pub define trait Scored as\nscore() => int;\nend\n"));
+    let explicit = fmt("pub define trait Scored as\nmtd score() => int;\nend\n");
+    assert!(explicit.contains("\n  mtd score() => int;\nend"), "{explicit}");
     let out = fmt("pub actor Echo\nreceive(int m): void {\nself.end();\nreturn;\n}\nend\n");
     assert!(
         out.contains("  receive(int m): void {\n    self.end();"),

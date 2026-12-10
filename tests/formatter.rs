@@ -482,11 +482,11 @@ end
   }
 
   define interface LocalShape
-    fnc project(String value) => String;
+    project(String value) => String;
   end
 
   define trait Retryable
-    fnc retry() => bool;
+    retry() => bool;
   end
 end
 "#;
@@ -531,7 +531,7 @@ fi
 "#;
     let expected = r#"shared actor Cleaner {
   pub compact(): void {
-    if ready; then
+    if ready; do
       actor.gc();
     else
       return;
@@ -579,7 +579,7 @@ return;
 "#;
     let expected = r#"fnc outer() -> void {
   define interface Local
-    fnc run() => int;
+    run() => int;
   end
   return;
 }
@@ -594,7 +594,7 @@ fnc area() -> f64;
 }
 "#;
     let expected = r#"pub interface Shape {
-  fnc area() => f64;
+  area() => f64;
 }
 "#;
     assert_eq!(format_source(src).unwrap(), expected);
@@ -642,7 +642,7 @@ end
 }
 
 define interface Factory
-  fnc make_callback() => (() => int);
+  make_callback() => (() => int);
 end
 "#;
     assert_eq!(format_source(src).unwrap(), expected);
@@ -684,7 +684,7 @@ fi
 }
 "#;
     let formatted = format_source(valid).unwrap();
-    assert!(formatted.contains("  if ready; then"));
+    assert!(formatted.contains("  if ready; do"));
     assert!(formatted.contains("    while busy; do"));
     assert!(formatted.contains("  fi"));
 
@@ -710,7 +710,7 @@ fn rejects_unterminated_keyword_blocks() {
 }
 
 #[test]
-fn canonicalizes_route_guard_do_to_then() {
+fn preserves_route_guard_do() {
     let src = r#"fnc validate(int handler_id, Pattern pattern) => Result {
 if handler_id < 0; do
 return Err("handler_id must be non-negative");
@@ -725,13 +725,13 @@ fi
 "#;
 
     let expected = r#"fnc validate(int handler_id, Pattern pattern) -> Result {
-  if handler_id < 0; then
+  if handler_id < 0; do
     return Err("handler_id must be non-negative");
   fi
-  if !pattern.is_valid(); then
+  if !pattern.is_valid(); do
     return Err("invalid route pattern");
   fi
-  if pattern.size() > self.max_segments_value; then
+  if pattern.size() > self.max_segments_value; do
     return Err("route pattern exceeds max_segments");
   fi
 }
@@ -812,9 +812,9 @@ fi
 }
 "#;
     let expected = r#"fnc choose(int value) -> int {
-  if value < 0 then
+  if value < 0 do
     return -1;
-  elif value == 0; then
+  elif value == 0; do
     return 0;
   elif value == 1 then
     return 1;
@@ -839,7 +839,7 @@ fi
 "#;
     let expected = r#"fnc text() -> String {
   // elseif fake; do
-  if ready; then
+  if ready; do
     return "else if nope do";
   else
     return "then";
@@ -1032,7 +1032,7 @@ fn select_header_separator_ignores_ternary_colons_and_optional_casts() {
 }
 
 #[test]
-fn canonicalizes_route_guard_conditionals_to_then_and_elif() {
+fn preserves_route_guard_delimiters_and_canonicalizes_elif() {
     let src = r#"fnc validate(int handler_id, Pattern pattern) -> Result {
 if handler_id < 0; do
 return Err("handler_id must be non-negative");
@@ -1047,9 +1047,9 @@ fi
 "#;
 
     let expected = r#"fnc validate(int handler_id, Pattern pattern) -> Result {
-  if handler_id < 0; then
+  if handler_id < 0; do
     return Err("handler_id must be non-negative");
-  elif !pattern.is_valid(); then
+  elif !pattern.is_valid(); do
     return Err("invalid route pattern");
   elif pattern.size() > self.max_segments_value then
     return Err("route pattern exceeds max_segments");
@@ -1261,7 +1261,7 @@ return value.id;
 }
 
 #[test]
-fn legacy_instance_fnc_is_canonicalized_but_explicit_method_and_static_fnc_remain() {
+fn legacy_instance_fnc_and_mtd_use_canonical_instance_spelling() {
     let input = r#"define actor ConnectionActor as
 final rooms: Map<RoomId, ActorGroup>
 
@@ -1274,7 +1274,7 @@ group.join(permit)
 fnc leave_room(group: ActorGroup) {
 group.leave()
 }
-suspend method explicit_join(group: ActorGroup) {
+suspend mtd explicit_join(group: ActorGroup) {
 group.join()
 }
 static fnc static_send(group: ActorGroup) {
@@ -1283,7 +1283,7 @@ group.leave()
 end
 define class Client as
 fnc legacy(): int { return 1; }
-method explicit(): int { return 2; }
+mtd explicit(): int { return 2; }
 static fnc helper(): int { return 3; }
 end
 fnc standalone(): int { return 4; }
@@ -1291,10 +1291,10 @@ fnc standalone(): int { return 4; }
     let out = format_source(input).unwrap();
     assert!(out.contains("suspend join_room("), "{out}");
     assert!(out.contains("  leave_room(ActorGroup group) {"), "{out}");
-    assert!(out.contains("suspend method explicit_join("), "{out}");
+    assert!(out.contains("suspend mtd explicit_join("), "{out}");
     assert!(out.contains("static fnc static_send("), "{out}");
     assert!(out.contains("  legacy() -> int {"), "{out}");
-    assert!(out.contains("  method explicit() -> int {"), "{out}");
+    assert!(out.contains("  mtd explicit() -> int {"), "{out}");
     assert!(out.contains("  static fnc helper() -> int {"), "{out}");
     assert!(out.contains("fnc standalone() -> int {"), "{out}");
     assert!(!out.contains("fnc join_room"), "{out}");
@@ -1329,7 +1329,7 @@ fnc suspend pub deferred(): int { return 2; }
 pub fnc async compute(): int { return 3; }
 fnc static pub reusable(): int { return 4; }
 fnc method_name(): int { return 5; }
-method method(): int { return 6; }
+mtd method(): int { return 6; }
 end
 "#;
     let once = format_source(src).unwrap();
@@ -1341,7 +1341,7 @@ end
         "{once}"
     );
     assert!(once.contains("  method_name() -> int {"), "{once}");
-    assert!(once.contains("  method method() -> int {"), "{once}");
+    assert!(once.contains("  mtd method() -> int {"), "{once}");
     assert_eq!(once, format_source(&once).unwrap());
 }
 
@@ -1367,13 +1367,13 @@ end
 fn bare_keyword_actor_end_body_is_an_instance_method_scope() {
     let src = r#"shared actor Worker as
 fnc handle(): int { return 1; }
-method explicit(): int { return 2; }
+mtd explicit(): int { return 2; }
 static fnc helper(): int { return 3; }
 end
 "#;
     let out = format_source(src).unwrap();
     assert!(out.contains("  handle(): int {"), "{out}");
-    assert!(out.contains("  method explicit(): int {"), "{out}");
+    assert!(out.contains("  mtd explicit(): int {"), "{out}");
     assert!(out.contains("  static fnc helper(): int {"), "{out}");
     assert_eq!(out, format_source(&out).unwrap());
 }
@@ -1468,7 +1468,7 @@ end
 "#;
     let canonical = format_source(braced).unwrap();
     assert!(
-        canonical.contains("on is MessagePatterns.Reset as m {"),
+        canonical.contains("is MessagePatterns.Reset as m {") && !canonical.contains("on is MessagePatterns.Reset as m {"),
         "{canonical}"
     );
     assert!(
@@ -2233,4 +2233,61 @@ fn unchecked_call_markers_preserve_call_scope() {
     assert!(formatted.contains("await unchecked fetch()"));
     assert!(formatted.contains("trap unchecked read()"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn explicit_mtd_prefix_is_preserved_without_stealing_method_names() {
+    let source = r#"define class C as
+  pub mtd explicit(): int { return 2; }
+  mtd already() -> int { return 3; }
+  method(): int { return 4; }
+  fnc legacy(): int { return 5; }
+  fnc method(): int { return 8; }
+  mtd method(): int { return 9; }
+  static fnc helper(): int { return 6; }
+end
+pub fnc method(): int { return 7; }
+"#;
+    let formatted = oreslang_format::format_source(source).unwrap();
+    assert!(
+        formatted.contains("pub mtd explicit() -> int {"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("mtd already() -> int {"), "{formatted}");
+    assert!(formatted.contains("  method() -> int {"), "{formatted}");
+    assert!(formatted.contains("  legacy() -> int {"), "{formatted}");
+    assert!(
+        formatted.contains("  method() -> int {\n    return 8;\n  }"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("  mtd method() -> int {\n    return 9;\n  }"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("static fnc helper() -> int {"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("pub fnc method() -> int {"),
+        "{formatted}"
+    );
+    assert!(!formatted.contains("  method explicit()"), "{formatted}");
+    assert_eq!(
+        formatted,
+        oreslang_format::format_source(&formatted).unwrap()
+    );
+}
+
+#[test]
+fn suspension_modifier_spellings_survive_rust_formatting() {
+    for spelling in ["suspends", "susp", "⧖", "∂"] {
+        let source = format!(
+            "pub {spelling} fnc fetch(): int {{ return 42; }}\n// {spelling} fnc comment\n"
+        );
+        let formatted = format_source(&source).unwrap();
+        assert!(formatted.contains(&format!("pub {spelling} fnc fetch")), "{formatted}");
+        assert!(formatted.contains(&format!("// {spelling} fnc comment")), "{formatted}");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
 }

@@ -18,3 +18,10 @@ fn spaced_keyword_and_opaque_text_are_not_rejected() {
     assert!(out.contains("// trap!(42)"));
     assert!(out.contains("\"copy!!value\""));
 }
+
+#[test]
+fn compact_bang_with_unicode_identifier_suffix_is_not_repaired() {
+    let source = "fnc f(): int {\n return copy!eqé;\n}\n";
+    let error = format_source(source).expect_err("compact Unicode operand must not be repaired");
+    assert!(error.message().contains("E_BANG_KEYWORD_WHITESPACE"), "{error}");
+}

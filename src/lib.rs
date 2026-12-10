@@ -48,12 +48,16 @@ impl std::error::Error for FormatError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DefineKind {
+    Maybe,
+    Try,
     Switch,
     Match,
     Select,
     Module,
     Class,
     Actor,
+    Protocol,
+    ProtocolState,
     Interface,
     Contract,
     Trait,
@@ -99,7 +103,7 @@ enum PrevEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeywordTerminator {
     FiKeyword,
-    FiBraced,
+    FiBraced(usize),
     Done,
 }
 
@@ -108,6 +112,58 @@ struct LexState {
     block_comment: u32,
     quote: Option<char>,
     escape: bool,
+}
+
+/// Normalize visible binding queries without changing comments or literals.
+fn canonicalize_typeof_queries(source: &str) -> Result<String, FormatError> {
+    let mut out = String::with_capacity(source.len());
+    let mut state = LexState::default();
+    for (line_idx, line) in source.split_inclusive('\n').enumerate() {
+        let words = visible_word_spans(line, state);
+        scan_visible(line, &mut state);
+        let mut previous = 0usize;
+        for span in words {
+            if span.start < previous || &line[span.start..span.end] != "typeof" {
+                continue;
+            }
+            // Member selectors and symbols are not the type-query keyword.
+            if line[..span.start].trim_end().ends_with(['.', '#']) {
+                continue;
+            }
+            let tail = line[span.end..].trim_start();
+            if tail.starts_with('!') {
+                return Err(FormatError::new(
+                    line_idx + 1,
+                    "typeof! is not a type query; use 'typeof name'",
+                ));
+            }
+            let Some(inner) = tail.strip_prefix('(') else {
+                continue;
+            };
+            let inner = inner.trim_start();
+            let Some(first) = inner.chars().next() else {
+                continue;
+            };
+            if !first.is_ascii_alphabetic() && first != '_' {
+                continue;
+            }
+            let end_name = inner
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(inner.len());
+            let name = &inner[..end_name];
+            let after = inner[end_name..].trim_start();
+            if !after.starts_with(')') || name == "fnc" {
+                continue;
+            }
+            let end = line.len() - after.len() + 1;
+            out.push_str(&line[previous..span.start]);
+            out.push_str("typeof ");
+            out.push_str(name);
+            previous = end;
+        }
+        out.push_str(&line[previous..]);
+    }
+    Ok(out)
 }
 
 fn normalize_header_type_source(text: &str) -> Option<String> {
@@ -312,7 +368,19 @@ fn parse_type_atom_chunks(chunks: &[&str], index: &mut usize) -> bool {
             } else if chunks[*index].starts_with("fnc(") {
                 *index += 1;
             } else {
-                return false;
+                let candidate = chunks[*index];
+                if !candidate
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    || !candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return false;
+                }
+                *index += 1;
+                return true;
             }
             if *index >= chunks.len() || chunks[*index] != "=>" {
                 return false;
@@ -593,7 +661,7 @@ fn reject_compact_bang_keywords(source: &str) -> Result<(), FormatError> {
             }
             let Some(suffix) = line[span.end..].strip_prefix('!') else { continue; };
             if suffix.starts_with('=') || (suffix.starts_with("eq") &&
-                suffix[2..].chars().next().is_none_or(|c| !is_ident_char(c))) {
+                suffix[2..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))) {
                 continue;
             }
             let rest = if word == "copy" { suffix.strip_prefix('!').unwrap_or(suffix) } else { suffix };
@@ -626,6 +694,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             "bare CR line terminator is ambiguous (comment boundaries differ between the compilers and the spec); convert the file to LF or CRLF first",
         ));
     }
+    let normalized = canonicalize_typeof_queries(&normalized)?;
     let normalized = canonicalize_hash_symbol_quotes(&normalized);
     // Legacy/hand-formatted explicit callable headers may already split their
     // parameter list across physical lines. Reassemble only that narrow header
@@ -646,6 +715,8 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
     let mut pending_blank = false;
     let mut prev_event = PrevEvent::Other;
     let mut define_stack: Vec<DefineFrame> = Vec::new();
+    // Atto maybe v1 requires one explicit value-failure else before end.
+    let mut maybe_else_orders = std::collections::HashSet::<usize>::new();
     let mut brace_stack: Vec<BraceFrame> = Vec::new();
     let mut keyword_stack: Vec<KeywordTerminator> = Vec::new();
     let mut lex = LexState::default();
@@ -722,6 +793,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         content = canonicalize_forever_loop_line(&content, lex);
         content = canonicalize_rt_cooperate_line(&content, lex);
         content = canonicalize_ownership_aliases_line(&content, lex);
+        content = canonicalize_same_name_const_pair(&content, lex);
         // Generator declaration headers are preserved verbatim (apart from
         // indentation). The production backends currently admit disjoint
         // spellings: Java accepts `fnc gen*`, `async fnc gen*` and
@@ -732,11 +804,23 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         content = canonicalize_export_line(&content);
         let instance_member =
             keyword_stack.is_empty() && in_direct_instance_container(&define_stack, &brace_stack);
+        // Interface and trait signatures, and struct instance members, are
+        // also methods. Do not broaden executable class/actor detection or
+        // the opt-in --insert-mtd behavior in other contexts.
+        let method_spelling_member = instance_member
+            || (keyword_stack.is_empty()
+                && pending_callable_parameter_depth == 0
+                && in_direct_nominal_method_container(&define_stack, &brace_stack));
+        if method_spelling_member && pending_callable_parameter_depth == 0
+            && obsolete_method_introducer(&content, lex)
+        {
+            return Err(FormatError::new(line_no, "obsolete method introducer; use mtd"));
+        }
         if !generator_header {
             content = canonicalize_declaration_line(
                 &content,
                 lex,
-                instance_member,
+                method_spelling_member,
                 keyword_stack.is_empty()
                     && in_direct_storage_container(&define_stack, &brace_stack),
             );
@@ -767,8 +851,23 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         let structural = structural_content.trim_start();
 
         let starts_end = starts_block_keyword(structural, "end");
-        // Brace-form conditionals still close with `fi` (Java parseIf:
-        // "every if closes with fi"); the idiomatic spelling is `} fi`.
+        // A completed braced conditional does not own a following outer fi.
+        // Keep a legacy explicit fi only when no enclosing keyword-if owns it.
+        while let Some(KeywordTerminator::FiBraced(depth)) = keyword_stack.last().copied() {
+            if brace_stack.len() > depth {
+                break;
+            }
+            let parent_keyword_if = keyword_stack[..keyword_stack.len() - 1]
+                .iter().any(|frame| matches!(frame, KeywordTerminator::FiKeyword));
+            let branch = starts_block_keyword(structural, "else")
+                || starts_block_keyword(structural, "elif");
+            if (branch && (structural.contains('{') || !parent_keyword_if))
+                || (starts_block_keyword(structural, "fi") && !parent_keyword_if) {
+                break;
+            }
+            keyword_stack.pop();
+        }
+        // Explicit legacy `} fi` is retained when it belongs to the braced form.
         let brace_fi = {
             let after_braces =
                 structural.trim_start_matches(|c: char| c == '}' || c.is_whitespace());
@@ -777,7 +876,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
                 && starts_block_keyword(after_braces, "fi")
                 && after_braces.trim_end() == "fi"
         };
-        if brace_fi && !matches!(keyword_stack.last(), Some(KeywordTerminator::FiBraced)) {
+        if brace_fi && !matches!(keyword_stack.last(), Some(KeywordTerminator::FiBraced(_))) {
             return Err(FormatError::new(
                 line_no,
                 "encountered `} fi` without a matching brace-form `if`",
@@ -785,8 +884,29 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         }
         let starts_fi = starts_block_keyword(structural, "fi");
         let starts_done = starts_block_keyword(structural, "done");
+        // A keyword/end try owns its catch/finally arms; braced try forms
+        // are outside this stack and retain their original layout.
+        let try_arm = (starts_word(structural, "catch")
+            || starts_block_keyword(structural, "finally"))
+            && define_stack.last().is_some_and(|frame| {
+                frame.kind == DefineKind::Try
+                    && frame.brace_depth == brace_stack.len()
+                    && frame.keyword_depth == keyword_stack.len()
+            });
+        let maybe_else = starts_block_keyword(structural, "else")
+            && define_stack.last().is_some_and(|frame| {
+                frame.kind == DefineKind::Maybe
+                    && frame.brace_depth == brace_stack.len()
+                    && frame.keyword_depth == keyword_stack.len()
+            });
         let branch_line =
             starts_block_keyword(structural, "else") || starts_block_keyword(structural, "elif");
+        if maybe_else {
+            let owner = define_stack.last().expect("matching maybe frame");
+            if !maybe_else_orders.insert(owner.order) {
+                return Err(FormatError::new(line_no, "duplicate maybe else handler"));
+            }
+        }
 
         let fi_keyword_indented =
             starts_fi && matches!(keyword_stack.last(), Some(KeywordTerminator::FiKeyword));
@@ -795,7 +915,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
 
         if starts_fi {
             match keyword_stack.pop() {
-                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced) => {}
+                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced(_)) => {}
                 Some(KeywordTerminator::Done) => {
                     return Err(FormatError::new(
                         line_no,
@@ -814,7 +934,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         } else if starts_done {
             match keyword_stack.pop() {
                 Some(KeywordTerminator::Done) => {}
-                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced) => {
+                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced(_)) => {
                     return Err(FormatError::new(
                         line_no,
                         "encountered `done` where `fi` was expected",
@@ -830,9 +950,10 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         }
 
         if branch_line
+            && !maybe_else
             && !matches!(
                 keyword_stack.last(),
-                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced)
+                Some(KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced(_))
             )
         {
             return Err(FormatError::new(
@@ -843,7 +964,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
 
         let leading_closing_braces = leading_closing_braces(structural);
         let keyword_dedent = usize::from(
-            starts_end || starts_done || fi_keyword_indented || branch_keyword_indented,
+            starts_end || starts_done || fi_keyword_indented || branch_keyword_indented || try_arm || maybe_else,
         );
         let pre_dedent = leading_closing_braces + keyword_dedent;
         indent = indent.saturating_sub(pre_dedent);
@@ -865,6 +986,12 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             }
             if frame.kind == DefineKind::Callable {
                 ended_end_callable = Some(indent);
+            }
+            if frame.kind == DefineKind::Maybe && !maybe_else_orders.remove(&frame.order) {
+                return Err(FormatError::new(
+                    line_no,
+                    "maybe v1 requires an else handler before end",
+                ));
             }
             define_stack.pop();
         }
@@ -1099,11 +1226,25 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             indent = indent.saturating_sub(nonleading_closes - opens);
         }
 
-        if let Some(kind) = define_kind(structural) {
+        // Protocol state blocks are end-delimited only inside a protocol. A
+        // plain actor state field or a call named state must not open a frame.
+        let mut protocol_words = structural.split_whitespace();
+        let state_header = matches!(
+            (protocol_words.next(), protocol_words.next(),
+             protocol_words.next(), protocol_words.next()),
+            (Some("state"), Some(_name), Some("as"), None)
+        );
+        let protocol_state = define_stack.last().is_some_and(|f|
+            f.kind == DefineKind::Protocol) && state_header;
+        if let Some(kind) = if protocol_state {
+            Some(DefineKind::ProtocolState)
+        } else { define_kind(structural) } {
             // Empty type-only bodies may keep their matching `as end` on
             // one line; they must not leave a phantom block frame behind.
-            let compact_empty_type = matches!(kind, DefineKind::Trait | DefineKind::Interface)
-                && structural.trim_end().ends_with(" as end");
+            let compact_empty_type = matches!(
+                kind,
+                DefineKind::Trait | DefineKind::Interface | DefineKind::Actor
+            ) && structural.trim_end().ends_with(" as end");
             if !structural.contains('{') && !ends_statement(structural) && !compact_empty_type {
                 next_order += 1;
                 define_stack.push(DefineFrame {
@@ -1114,6 +1255,37 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
                 });
                 indent += 1;
             }
+        }
+
+        // "try" without an opening brace is an end-delimited block.
+        // Store it alongside callable/dispatch frames so nested constructs
+        // close at their own END and cannot steal the outer try terminator.
+        if structural.trim() == "try" {
+            next_order += 1;
+            define_stack.push(DefineFrame {
+                kind: DefineKind::Try,
+                order: next_order,
+                brace_depth: brace_stack.len(),
+                keyword_depth: keyword_stack.len(),
+            });
+            indent += 1;
+        }
+
+        // These contextual forms open an end-delimited value-match scope.
+        // A variable named maybe (e.g. return maybe;) is not a scope.
+        if matches!(structural.trim(), "do maybe" | "return maybe") {
+            next_order += 1;
+            define_stack.push(DefineFrame {
+                kind: DefineKind::Maybe,
+                order: next_order,
+                brace_depth: brace_stack.len(),
+                keyword_depth: keyword_stack.len(),
+            });
+            indent += 1;
+        }
+
+        if try_arm || maybe_else {
+            indent += 1;
         }
 
         if end_delimited_callable {
@@ -1157,7 +1329,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
                             && rest.trim_end().ends_with('}')
                     });
             if !self_closed {
-                keyword_stack.push(KeywordTerminator::FiBraced);
+                keyword_stack.push(KeywordTerminator::FiBraced(brace_depth_before_line));
             }
         } else if opens_do_block(structural) && !branch_line {
             keyword_stack.push(KeywordTerminator::Done);
@@ -1267,9 +1439,12 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             "unterminated define, callable, or dispatch block (expected `end`)",
         ));
     }
+    while matches!(keyword_stack.last(), Some(KeywordTerminator::FiBraced(depth)) if brace_stack.len() <= *depth) {
+        keyword_stack.pop();
+    }
     if let Some(terminator) = keyword_stack.last() {
         let message = match terminator {
-            KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced => {
+            KeywordTerminator::FiKeyword | KeywordTerminator::FiBraced(_) => {
                 "unterminated `if` block (expected `fi`)"
             }
             KeywordTerminator::Done => "unterminated `... do` block (expected `done`)",
@@ -1341,6 +1516,14 @@ fn canonicalize_legacy_catchall(
 /// fictitious block.
 fn end_delimited_dispatch_kind(line: &str) -> Option<DefineKind> {
     let lexed = select::tokens(line);
+    // A subject-elided pipeline stage owns its end just like a direct
+    // match expression. The shared token scanner ignores comments/strings.
+    // The outer formatting pass separately excludes brace-delimited heads.
+    if lexed.windows(3).any(|w| w[0].text == "|" && w[1].text == ">"
+        && w[0].end == w[1].start && w[2].text == "match"
+        && lexed.iter().any(|t| t.start > w[2].end && t.text == "over")) {
+        return Some(DefineKind::Match);
+    }
     let mut index = 0usize;
     match lexed.first()?.text {
         "return" | "do" => index = 1,
@@ -1482,6 +1665,22 @@ fn in_direct_instance_container(define_stack: &[DefineFrame], brace_stack: &[Bra
                 other
             }
         }
+        (Some((_, value)), None) | (None, Some((_, value))) => value,
+        (None, None) => false,
+    }
+}
+
+// Only direct nominal instance contracts/members use the method spelling
+// rule. A module/namespace/static contract specifies free/static functions.
+fn in_direct_nominal_method_container(define_stack: &[DefineFrame], brace_stack: &[BraceFrame]) -> bool {
+    let latest_define = define_stack.last().map(|frame| {
+        (frame.order, matches!(frame.kind, DefineKind::Interface | DefineKind::Trait | DefineKind::Struct))
+    });
+    let latest_brace = brace_stack.last().map(|frame| {
+        (frame.order, matches!(frame.kind, BraceKind::Interface | BraceKind::Trait | BraceKind::Struct))
+    });
+    match (latest_define, latest_brace) {
+        (Some((a, value)), Some((b, other))) => if a > b { value } else { other },
         (Some((_, value)), None) | (None, Some((_, value))) => value,
         (None, None) => false,
     }
@@ -1820,6 +2019,9 @@ fn insert_contextual_mtd(line: &str, initial: LexState) -> String {
                 | "async"
                 | "suspend"
                 | "suspends"
+                | "susp"
+                | "⧖"
+                | "∂"
                 | "critical"
                 | "structural"
                 | "abstract"
@@ -1943,8 +2145,12 @@ fn canonicalize_declaration_line(
         return line.to_string();
     }
 
+    if let Some(denotation) = canonicalize_denotation_prefix(line, &words) {
+        return denotation;
+    }
+
     (instance_member
-        .then(|| canonicalize_instance_method_fnc(line, &words))
+        .then(|| canonicalize_instance_method_prefix(line, &words))
         .flatten())
     .or_else(|| {
         class_member
@@ -1959,6 +2165,33 @@ fn canonicalize_declaration_line(
     .or_else(|| canonicalize_actor_declaration(line, &words))
     .or_else(|| canonicalize_callable_declaration(line, &words))
     .unwrap_or_else(|| line.to_string())
+}
+
+/// Normalize whitespace in the already-ordered contextual denotation prefix.
+/// No migration from declare/define, no modifier reordering, and no RHS edits.
+/// Package-qualified visibility and multiline/comment-split prefixes are
+/// preserved until the compiler's full grammar is available.
+fn canonicalize_denotation_prefix(line: &str, words: &[WordSpan]) -> Option<String> {
+    let spelling = |i: usize| words.get(i).map(|span| &line[span.start..span.end]);
+    if spelling(0) != Some("denote") {
+        return None;
+    }
+    let kind_index = match spelling(1)? {
+        "type" => 1,
+        "pub" | "private" if spelling(2) == Some("type") => 2,
+        _ => return None,
+    };
+    let name_index = kind_index + 1;
+    if words.len() <= name_index || !plain_word_prefix(line, &words[..=name_index]) {
+        return None;
+    }
+    // The next word must be a name, not a misplaced visibility or kind.
+    if matches!(spelling(name_index)?, "denote" | "declare" | "define" | "pub" | "private" | "type") {
+        return None;
+    }
+    let prefix = &words[..=name_index];
+    let canonical: Vec<&str> = prefix.iter().map(|span| &line[span.start..span.end]).collect();
+    Some(rewrite_word_prefix(line, prefix, &canonical))
 }
 
 /// Normalize only explicitly declared type-only source headers. The contextual
@@ -2083,10 +2316,31 @@ fn canonicalize_defined_type_alias(line: &str, words: &[WordSpan]) -> Option<Str
     Some(rewrite_word_prefix(line, prefix, &canonical))
 }
 
-// Legacy "fnc name(...)" inside a class or actor is an instance method,
-// not a static, reifiable function. Drop only that declaration marker.
-// In particular never touch static fnc, comments, strings or nested callables.
-fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<String> {
+// Diagnose only a contextual obsolete introducer, not an identifier named
+// method(), a type field, a comment or a nested callable.
+fn obsolete_method_introducer(line: &str, initial: LexState) -> bool {
+    let words = visible_word_spans(line, initial);
+    let mut index = 0;
+    while index < words.len()
+        && matches!(&line[words[index].start..words[index].end],
+            "pub" | "private" | "async" | "suspend" | "suspends" |
+            "critical" | "structural" | "abstract")
+    {
+        index += 1;
+    }
+    if index + 1 >= words.len()
+        || &line[words[index].start..words[index].end] != "method"
+        || !plain_word_prefix(line, &words[..=index + 1])
+    {
+        return false;
+    }
+    let tail = line[words[index + 1].end..].trim_start();
+    tail.starts_with('(') || generic_method_parameter_list(tail)
+}
+
+// In a direct nominal method scope, legacy fnc becomes a bare declaration.
+// Keep explicit mtd, statics, names, comments and nested bodies unchanged.
+fn canonicalize_instance_method_prefix(line: &str, words: &[WordSpan]) -> Option<String> {
     let is_modifier = |word: &str| {
         matches!(
             word,
@@ -2094,6 +2348,9 @@ fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<St
                 | "private"
                 | "async"
                 | "suspends"
+                | "susp"
+                | "⧖"
+                | "∂"
                 | "suspend"
                 | "critical"
                 | "structural"
@@ -2101,15 +2358,20 @@ fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<St
         )
     };
     let mut prefix_len = 0;
-    let mut saw_fnc = false;
+    let mut keyword: Option<&str> = None;
     let mut modifiers: Vec<&str> = Vec::new();
     for span in words {
         let word = &line[span.start..span.end];
         if word == "fnc" {
-            if saw_fnc {
+            if keyword.is_some() {
+                // Do not normalize a repeated introducer into a new header.
+                let following = line[span.end..].trim_start();
+                if following.starts_with('(') || following.starts_with('<') {
+                    break;
+                }
                 return None;
             }
-            saw_fnc = true;
+            keyword = Some(word);
         } else if is_modifier(word) {
             if modifiers.contains(&word) {
                 return None;
@@ -2120,7 +2382,7 @@ fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<St
         }
         prefix_len += 1;
     }
-    if !saw_fnc || prefix_len >= words.len() {
+    if keyword.is_none() || prefix_len >= words.len() {
         return None;
     }
     // No static modifier, comments, punctuation or expressions may appear
@@ -2128,7 +2390,7 @@ fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<St
     // without manufacturing plausible-looking source.
     if !plain_word_prefix(line, &words[..=prefix_len])
         || (modifiers.contains(&"pub") && modifiers.contains(&"private"))
-        || (modifiers.contains(&"suspend") && modifiers.contains(&"suspends"))
+        || modifiers.iter().filter(|&&word| matches!(word, "suspend" | "suspends" | "susp" | "⧖" | "∂")).count() > 1
     {
         return None;
     }
@@ -2145,6 +2407,9 @@ fn canonicalize_instance_method_fnc(line: &str, words: &[WordSpan]) -> Option<St
         "async",
         "suspend",
         "suspends",
+        "susp",
+        "⧖",
+        "∂",
         "critical",
         "structural",
         "abstract",
@@ -2430,6 +2695,9 @@ fn canonicalize_callable_declaration(line: &str, words: &[WordSpan]) -> Option<S
                 | "async"
                 | "suspend"
                 | "suspends"
+                | "susp"
+                | "⧖"
+                | "∂"
                 | "generator"
                 | "nlex"
                 | "pure"
@@ -2498,7 +2766,7 @@ fn canonicalize_callable_declaration(line: &str, words: &[WordSpan]) -> Option<S
             }
             "static" => set_once(&mut is_static),
             "async" => set_once(&mut is_async),
-            "suspend" | "suspends" => {
+            "suspend" | "suspends" | "susp" | "⧖" | "∂" => {
                 suspends_word = word;
                 set_once(&mut is_suspends)
             }
@@ -2635,7 +2903,7 @@ fn code_with_literal_placeholders(line: &str, initial: LexState) -> String {
 /// A visible line ending with a binary operator continues onto the next line.
 fn ends_with_continuation_operator(structural: &str) -> bool {
     let line = structural.trim_end();
-    for op in ["&&", "||", "|>", "==", "!="] {
+    for op in ["&&", "||", "|>", "==", "!=", ":="] {
         if line.ends_with(op) {
             return true;
         }
@@ -2643,6 +2911,19 @@ fn ends_with_continuation_operator(structural: &str) -> bool {
     if line.ends_with("->") || line.ends_with("=>") || line.ends_with("++") || line.ends_with("--")
     {
         return false;
+    }
+    // Contextual bang spellings are aliases of the corresponding pipeline
+    // words. Treat a contiguous, whole-word "pipe!" / "rpipe!" at the end
+    // of a visible line as a continuation without rewriting its spelling.
+    if let Some(prefix) = line.strip_suffix('!') {
+        let word_start = prefix
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !is_ident_char(c))
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        if matches!(&prefix[word_start..], "pipe" | "rpipe") {
+            return true;
+        }
     }
     let mut chars = line.chars().rev();
     let Some(last) = chars.next() else {
@@ -2662,9 +2943,27 @@ fn ends_with_continuation_operator(structural: &str) -> bool {
                 .rev()
                 .find(|&(_, c)| !is_ident_char(c))
                 .map_or(0, |(at, c)| at + c.len_utf8());
-            matches!(&line[word_start..], "and" | "or" | "pipe")
+            matches!(&line[word_start..], "and" | "or" | "pipe" | "rpipe")
         }
     }
+}
+
+// Only whole contextual pipeline words may begin a continuation. A
+// non-word immediately after the contiguous bang is required, so identifiers
+// such as pipe!suffix or rpipe!suffix do not receive operator indentation.
+fn starts_pipeline_keyword(line: &str, word: &str) -> bool {
+    if !starts_word(line, word) {
+        return false;
+    }
+    let suffix = &line[word.len()..];
+    let Some(after_bang) = suffix.strip_prefix('!') else {
+        return true;
+    };
+    !after_bang.starts_with('!')
+        && after_bang
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c))
 }
 
 /// A visible line beginning with a binary operator continues the previous one.
@@ -2676,7 +2975,8 @@ fn starts_with_continuation_operator(structural: &str) -> bool {
         || (line.starts_with('.') && !line.starts_with(".."))
         || starts_word(line, "and")
         || starts_word(line, "or")
-        || starts_word(line, "pipe")
+        || starts_pipeline_keyword(line, "pipe")
+        || starts_pipeline_keyword(line, "rpipe")
 }
 
 fn set_once(value: &mut bool) -> bool {
@@ -2784,6 +3084,7 @@ fn define_kind(line: &str) -> Option<DefineKind> {
             "module" => return Some(DefineKind::Module),
             "class" => return Some(DefineKind::Class),
             "actor" | "isoactor" => return Some(DefineKind::Actor),
+            "protocol" => return Some(DefineKind::Protocol),
             "interface" => return Some(DefineKind::Interface),
             "contract" => return Some(DefineKind::Contract),
             "trait" => return Some(DefineKind::Trait),
@@ -2899,17 +3200,36 @@ fn canonicalize_initialize_header(
 
 fn is_end_delimited_callable_header(structural: &str, instance_member: bool) -> bool {
     let line = structural.trim();
+    // A static fnc *inside a class* is still a legitimate :: callable.
+    // Do not relax the ban for top-level static declarations, nor treat an
+    // arbitrary static member as a callable frame without an exact marker.
+    let static_class_function = instance_member
+        && contains_word(line, "static")
+        && contains_word(line, "fnc")
+        && line.ends_with("::");
     if line.ends_with(';')
         || contains_word(line, "actor")
         || contains_word(line, "isoactor")
-        || contains_word(line, "static")
+        || (contains_word(line, "static") && !static_class_function)
         || contains_word(line, "abstract")
         || starts_word(line, "constructor")
     {
         return false;
     }
-    let standalone = contains_word(line, "fnc") || contains_word(line, "routine")
-        || explicit_receiver_method(line, LexState::default());
+    // An out-of-line 'mtd (receiver) method(args) -> Type' has two
+    // parenthesized groups. The first is the receiver, not the callable
+    // parameters. Only accept a visible mtd introducer, never a stray 'mtd'
+    // appearing inside a parameter, return type, string, or ordinary call.
+    let without_visibility = line
+        .strip_prefix("pub ")
+        .or_else(|| line.strip_prefix("private "))
+        .unwrap_or(line)
+        .trim_start();
+    // Inside a class, mtd is a normal single-parameter-list instance method.
+    // Only free-standing mtd declarations have the separate receiver group.
+    let out_of_line_mtd = !instance_member && starts_word(without_visibility, "mtd");
+    let standalone =
+        contains_word(line, "fnc") || contains_word(line, "routine") || out_of_line_mtd;
     // Bare class and actor methods have no 'fnc' introducer. Requiring an
     // explicit '::' avoids misclassifying a field, call or incomplete header.
     if !line.contains('(')
@@ -2918,8 +3238,32 @@ fn is_end_delimited_callable_header(structural: &str, instance_member: bool) -> 
     {
         return false;
     }
-    let Some(close) = callable_parameter_close(line, line.len(), LexState::default()) else {
-        return false;
+    let close = if out_of_line_mtd {
+        let Some(receiver_close) = first_parameter_bounds(line, line.len(), LexState::default()).map(|(_, close)| close)
+        else {
+            return false;
+        };
+        let after_receiver = &line[receiver_close + 1..];
+        let Some((method_open, method_close)) =
+            callable_parameter_bounds(after_receiver, after_receiver.len(), LexState::default())
+        else {
+            return false;
+        };
+        let method_name = after_receiver[..method_open].trim();
+        if !method_name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+            || !method_name.chars().all(is_ident_char)
+        {
+            return false;
+        }
+        receiver_close + 1 + method_close
+    } else {
+        let Some(close) = callable_parameter_close(line, line.len(), LexState::default()) else {
+            return false;
+        };
+        close
     };
     let header_tail = line[close + 1..].trim();
     if !header_tail.starts_with("->") {
@@ -2955,6 +3299,21 @@ fn is_callable_body_header(structural: &str, signature_context: bool) -> bool {
         return false;
     }
     let lower = structural.trim_start();
+    // The first parenthesis of a named typed binding belongs to its type,
+    // not the initializer callable. Preserve type-level arrows. Require
+    // whitespace after a binding qualifier so a method named final() still
+    // receives ordinary executable arrow normalization.
+    let binding_head = lower
+        .strip_prefix("pub ")
+        .or_else(|| lower.strip_prefix("private "))
+        .unwrap_or(lower);
+    if ["const", "let", "val", "final"].iter().any(|keyword| {
+        binding_head
+            .strip_prefix(keyword)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    }) {
+        return false;
+    }
     for kw in [
         "if", "for", "while", "switch", "match", "catch", "recover", "defer", "when", "case",
         "default",
@@ -3365,7 +3724,21 @@ fn canonicalize_pipe_lambda_parameter_order(line: &str, initial: LexState) -> St
             return line.to_string();
         };
         let candidate = search + relative;
-        if line[candidate + 1..].trim_start().starts_with("->") {
+        let suffix = line[candidate + 1..].trim_start();
+        // A colon-annotated return type sits between the closing pipe and
+        // the body arrow: |name: T| : void -> { ... }. Accept only a
+        // bounded, comment-free type spelling here; do not mistake an OR
+        // operator or a malformed colon suffix for a lambda header.
+        let colon_result = suffix.strip_prefix(':').and_then(|after_colon| {
+            let (ty, _) = after_colon.split_once("->")?;
+            let ty = ty.trim();
+            (!ty.is_empty() && ty.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || ch.is_ascii_whitespace()
+                    || matches!(ch, '_' | '.' | '<' | '>' | ',' | '?' | '[' | ']')
+            })).then_some(())
+        }).is_some();
+        if suffix.starts_with("->") || colon_result {
             break candidate;
         }
         search = candidate + 1;
@@ -3540,7 +3913,7 @@ fn callable_parameter_bounds(
     // The receiver is followed by the actual method name, not another
     // arbitrary parenthesized expression. Preserve the receiver verbatim.
     let name = rest[..open].trim();
-    if name.is_empty() || !name.chars().all(is_ident_char) {
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !name.chars().all(is_ident_char) {
         return None;
     }
     Some((offset + open, offset + close))
@@ -3634,6 +4007,37 @@ struct WordSpan {
     end: usize,
 }
 
+/// Quote the static lexical key in the narrow, inferred declaration form
+/// `const name = name := value`. Do not treat a call argument, record field,
+/// typed declaration, or name-derived binding as this production. The RHS
+/// and its evaluation order are unchanged. Only plain ASCII identifiers
+/// are rewritten; unsupported spellings and comments between tokens stay
+/// untouched rather than guessing the compiler's lexical interpretation.
+fn canonicalize_same_name_const_pair(line: &str, initial: LexState) -> String {
+    if initial.block_comment > 0 || initial.quote.is_some() {
+        return line.to_owned();
+    }
+    let words = visible_word_spans(line, initial);
+    let [decl, binder, key, ..] = words.as_slice() else {
+        return line.to_owned();
+    };
+    let name = &line[binder.start..binder.end];
+    if &line[decl.start..decl.end] != "const"
+        || !plain_word_prefix(line, &words[..2])
+        || line[decl.end..binder.start].is_empty()
+        || line[binder.end..key.start].trim() != "="
+        || &line[key.start..key.end] != name
+        || !line[key.end..].trim_start().starts_with(":=")
+        || !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return line.to_owned();
+    }
+    let mut result = line.to_owned();
+    result.replace_range(key.start..key.end, &format!("\"{name}\""));
+    result
+}
+
 fn canonicalize_conditional_line(line: &str, initial: LexState) -> String {
     let words = visible_word_spans(line, initial);
     if words.is_empty() {
@@ -3673,14 +4077,18 @@ fn canonicalize_conditional_line(line: &str, initial: LexState) -> String {
                 // The branch introducer is syntactic. A semicolon immediately
                 // before then/do is legacy punctuation, not a statement end.
                 // Preserve an explicit conditional separator while
-                // normalizing all surrounding whitespace and the then marker.
+                // normalizing whitespace without changing the branch category.
                 let has_separator = before.ends_with(';');
                 let replacement_start = if has_separator {
                     before.trim_end_matches(';').trim_end().len()
                 } else {
                     before.len()
                 };
-                let replacement = if has_separator { "; then" } else { " then" }.to_string();
+                let replacement = if has_separator {
+                    format!("; {last_word}")
+                } else {
+                    format!(" {last_word}")
+                };
                 replacements.push((replacement_start, last.end, replacement));
             }
         }
@@ -3749,6 +4157,9 @@ fn is_generator_declaration_header(line: &str, initial: LexState) -> bool {
                 | "async"
                 | "suspend"
                 | "suspends"
+                | "susp"
+                | "⧖"
+                | "∂"
                 | "generator"
                 | "gen"
                 | "nlex"
@@ -3891,6 +4302,12 @@ fn visible_word_spans(line: &str, initial: LexState) -> Vec<WordSpan> {
             continue;
         }
 
+        if matches!(c, '⧖' | '∂') {
+            words.push(WordSpan { start, end: start + c.len_utf8() });
+            i += 1;
+            continue;
+        }
+
         if is_ident_char(c) {
             let mut end = start + c.len_utf8();
             i += 1;
@@ -3910,7 +4327,8 @@ fn visible_word_spans(line: &str, initial: LexState) -> Vec<WordSpan> {
 
 fn opens_conditional_block(line: &str) -> bool {
     let t = line.trim_end();
-    starts_word(t.trim_start(), "if")
+    (starts_word(t.trim_start(), "if")
+        || t.trim_start().strip_prefix("do ").is_some_and(|rest| starts_word(rest.trim_start(), "if")))
         && (t.ends_with(" then")
             || t.ends_with("; then")
             || t.ends_with(" do")
@@ -4070,7 +4488,7 @@ fn canonicalize_ownership_aliases_line(line: &str, initial: LexState) -> String 
             i += 1;
             continue;
         }
-        if word(i) == "rt" && i + 1 < words.len()
+        if word(i) == "rt" && !line[..words[i].start].ends_with('#') && i + 1 < words.len()
             && whitespace_only(&line[words[i].end..words[i + 1].start])
         {
             let (end, replacement, consumed) = if i + 2 < words.len()
@@ -4133,7 +4551,7 @@ fn canonicalize_ownership_aliases_line(line: &str, initial: LexState) -> String 
         // Older mutable-borrow prefix remains accepted but must never survive
         // canonical formatting. Rewriting requires visible words, whitespace
         // between mut/borrow, and borrow immediately adjacent to its bang.
-        if word(i) == "mut" && i + 1 < words.len()
+        if word(i) == "mut" && !line[..words[i].start].ends_with('#') && i + 1 < words.len()
             && word(i + 1) == "borrow"
             && whitespace_only(&line[words[i].end..words[i + 1].start])
             && line[words[i + 1].end..].starts_with('!')
@@ -4178,7 +4596,7 @@ fn canonicalize_ownership_aliases_line(line: &str, initial: LexState) -> String 
     let mut inserts = Vec::new();
     for span in words {
         let name = &result[span.start..span.end];
-        if !verb(name) || !result[span.end..].starts_with('!') {
+        if !verb(name) || result[..span.start].ends_with('#') || !result[span.end..].starts_with('!') {
             continue;
         }
         let at = span.end + if name == "copy" && result[span.end..].starts_with("!!") { 2 } else { 1 };
@@ -4216,6 +4634,7 @@ fn canonicalize_ownership_aliases_line(line: &str, initial: LexState) -> String 
     let mut qualifier_parens = Vec::new();
     for span in visible_word_spans(&normalized, initial) {
         if &normalized[span.start..span.end] == "borrow"
+            && !normalized[..span.start].ends_with('#')
             && normalized[span.end..].starts_with("! mut(")
         {
             qualifier_parens.push(span.end + "! mut".len());
@@ -5163,8 +5582,8 @@ end
         let got = format_source(src).unwrap();
         assert!(got.contains("fnc load(int id) => tuple (int, string);"));
         assert!(got.contains("fnc build(int id) => Result<Option<tuple (int, string)>, string>;"));
-        assert!(got.contains("fnc run(int id) => int;"));
-        assert!(got.contains("fnc retry() => bool;"));
+        assert!(got.contains("run(int id) => int;"));
+        assert!(got.contains("retry() => bool;"));
         assert_eq!(format_source(&got).unwrap(), got);
     }
 
@@ -5249,8 +5668,8 @@ define class User implements Named, Retryable as
 end
 "#;
         let got = format_source(src).unwrap();
-        assert!(got.contains("fnc name() => String;"));
-        assert!(got.contains("fnc retry() => bool;"));
+        assert!(got.contains("name() => String;"));
+        assert!(got.contains("retry() => bool;"));
         assert!(got.contains("pub name() -> String {"));
     }
 
@@ -5285,5 +5704,170 @@ end
         assert!(format_source("fnc casty() -> int { return value as int; }\n").is_ok());
         let invalid = "initialize(int id) -> void as return;";
         assert!(canonicalize_initialize_header(invalid, LexState::default(), 1).is_err());
+    }
+    #[test]
+    fn typeof_binding_query_uses_bare_canonical_spelling() {
+        let source = "type T = typeof(value);\nfnc id(int x): typeof(x) { return x; }\n";
+        let formatted = format_source(source).expect("canonical formatter");
+        assert!(formatted.contains("typeof value"), "{formatted}");
+        assert!(formatted.contains("typeof x"), "{formatted}");
+        assert!(!formatted.contains("typeof("), "{formatted}");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn typeof_query_is_literal_and_comment_safe() {
+        let source = "// typeof(x) stays\nfnc show(): string { return \"typeof(x)\"; }\n";
+        let formatted = format_source(source).unwrap();
+        assert!(formatted.contains("// typeof(x)"), "{formatted}");
+        assert!(formatted.contains("\"typeof(x)\""), "{formatted}");
+    }
+
+    #[test]
+    fn typeof_bang_is_rejected_without_affecting_callable_signature() {
+        assert!(format_source("fnc bad(int x): typeof! x { return x; }\n").is_err());
+        assert!(format_source("fnc bad(int x): typeof !x { return x; }\n").is_err());
+        assert!(format_source("type F = typeof fnc(int) => int;\n").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pair_capture_v3_tests {
+    use super::*;
+
+    #[test]
+    fn pair_operator_is_a_continuation_but_capture_colon_is_not() {
+        assert!(ends_with_continuation_operator("const x :="));
+        assert!(ends_with_continuation_operator("x:="));
+        assert!(!ends_with_continuation_operator("const z = {:age}"));
+        assert!(!ends_with_continuation_operator(":age"));
+    }
+
+    #[test]
+    fn aggregate_forms_keep_distinct_tokens_and_round_trip() {
+        let src = r#"fnc example(): void {
+const name = "Alice";
+const age = 42;
+const p := 5;
+const r = {:name, :age};
+const s = struct{:name, :age};
+const t = (name := name, age := age);
+foo(...r);
+foo(x = p.value);
+logger.info("Request completed", {:name}, {:age});
+}"#;
+        let output = format_source(src).unwrap();
+        for fragment in ["const p := 5;", "{:name, :age}", "struct{:name, :age}",
+            "(name := name, age := age)", "foo(...r);", "foo(x = p.value);",
+            "logger.info(\"Request completed\", {:name}, {:age});"] {
+            assert!(output.contains(fragment), "missing {fragment}: {output}");
+        }
+        assert_eq!(format_source(&output).unwrap(),output);
+    }
+}
+
+#[cfg(test)]
+mod denote_header_v1_tests {
+    use super::*;
+
+    fn prefix(line: &str) -> Option<String> {
+        canonicalize_denotation_prefix(line, &visible_word_spans(line, LexState::default()))
+    }
+
+    #[test]
+    fn canonicalizes_only_plain_ordered_header_whitespace() {
+        for (input, expected) in [
+            ("denote   type   Dice = 5 | 6 | 7;", "denote type Dice = 5 | 6 | 7;"),
+            ("denote  pub  type  Pair<T> = [T, T];", "denote pub type Pair<T> = [T, T];"),
+            ("denote  private type Name = String; // keep", "denote private type Name = String; // keep"),
+        ] {
+            let actual = prefix(input).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(prefix(&actual).unwrap(), actual);
+        }
+    }
+
+    #[test]
+    fn leaves_comments_literals_legacy_and_unsupported_headers_alone() {
+        for input in [
+            "declare type Dice = 5 | 6 | 7;",
+            "define type Dice as int;",
+            "pub denote type Dice = int;",
+            "denote pub[pkg] type Dice = int;",
+            "denote /* keep */ type Dice = int;",
+            "// denote type Dice = int;",
+            "const s = \"denote type Dice = int;\";",
+            "denote(type, value);",
+            "denote actor Worker;",
+            "denote type pub = int;",
+            "denote type",
+        ] {
+            assert!(prefix(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn formatter_preserves_denotation_and_legacy_introducers() {
+        let source = "denote   type   Dice = 5 | 6 | 7;\ndeclare type Existing = int;\n// denote type Comment = int;\n";
+        let formatted = format_source(source).unwrap();
+        assert!(formatted.contains("denote type Dice = 5 | 6 | 7;"), "{formatted}");
+        assert!(formatted.contains("declare type Existing = int;"), "{formatted}");
+        assert!(formatted.contains("// denote type Comment = int;"), "{formatted}");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+}
+
+#[cfg(test)]
+mod same_name_pair_format_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_pair_key_rewrite_is_narrow_and_idempotent() {
+        for (src, expected) in [
+            ("const v = v := 5;", "const v = \"v\" := 5;"),
+            ("const key_2=key_2:=42;", "const key_2=\"key_2\":=42;"),
+            ("const v = v := v;", "const v = \"v\" := v;"),
+            ("const v = v := .{n=5};", "const v = \"v\" := .{n=5};"),
+            ("const v := 5;", "const v := 5;"),
+            ("const v = w := 5;", "const v = w := 5;"),
+            ("const v = \"v\" := 5;", "const v = \"v\" := 5;"),
+            ("const v = Pair.of(\"v\", 5);", "const v = Pair.of(\"v\", 5);"),
+            ("const Pair<int> v = v := 5;", "const Pair<int> v = v := 5;"),
+            ("foo(v = v := 5);", "foo(v = v := 5);"),
+            ("const v = (v := 5);", "const v = (v := 5);"),
+            ("const v = {v := 5};", "const v = {v := 5};"),
+            ("const v = v : = 5;", "const v = v : = 5;"),
+            ("const v = /* gap */ v := 5;", "const v = /* gap */ v := 5;"),
+            ("const v = v/* gap */:= 5;", "const v = v/* gap */:= 5;"),
+            ("// const v = v := 5;", "// const v = v := 5;"),
+            ("const msg = \"const v = v := 5;\";", "const msg = \"const v = v := 5;\";"),
+        ] {
+            let actual = canonicalize_same_name_const_pair(src, LexState::default());
+            assert_eq!(actual, expected, "{src}");
+            assert_eq!(canonicalize_same_name_const_pair(&actual, LexState::default()), actual);
+        }
+    }
+
+    #[test]
+    fn whole_formatter_preserves_context_and_rewrites_same_name_pair() {
+        let source = r#"fnc main(): int {
+const v = v := 5;
+const other = different := 8;
+const note = "const v = v := 5;";
+/* const v = v := 5; */
+foo(v = v := 5);
+return v.value;
+}"#;
+        let output = format_source(source).unwrap();
+        for expected in [
+            "const v = \"v\" := 5;",
+            "const other = different := 8;",
+            "const note = \"const v = v := 5;\";",
+            "/* const v = v := 5; */",
+            "foo(v = v := 5);",
+        ] {
+            assert!(output.contains(expected), "missing {expected}: {output}");
+        }
+        assert_eq!(format_source(&output).unwrap(), output);
     }
 }
