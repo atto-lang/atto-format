@@ -92,3 +92,62 @@ end
     assert!(formatted.contains("define actor Connection as end"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }
+
+
+#[test]
+fn par_protocol_header_and_explicit_local_states_roundtrip() {
+    let src = r#"define protocol FileSession
+sends OpenFile, ReadFile, CloseFile
+receives OpenResult, ReadResult, CloseResult
+as
+initial Unopened
+define state Unopened as
+on OpenFile -> Opened replies OpenResult
+end
+define state Opened as
+on ReadFile -> Opened replies ReadResult
+on CloseFile -> Closed replies CloseResult
+end
+define state Closed as
+terminal
+end
+end
+define actor FileServer implements FileSession as end
+"#;
+    let formatted = format_source(src).expect("format protocol header and nested states");
+    for line in [
+        "  sends OpenFile, ReadFile, CloseFile",
+        "  receives OpenResult, ReadResult, CloseResult",
+        "as",
+        "  initial Unopened",
+        "  define state Unopened as",
+        "    on OpenFile -> Opened replies OpenResult",
+        "  define state Opened as",
+        "    on ReadFile -> Opened replies ReadResult",
+        "  define state Closed as",
+        "    terminal",
+        "define actor FileServer implements FileSession as end",
+    ] {
+        assert!(formatted.lines().any(|actual| actual == line), "missing {line}: {formatted}");
+    }
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    assert!(is_formatted(&formatted).unwrap());
+}
+
+#[test]
+fn explicit_protocol_state_words_in_comments_do_not_open_frames() {
+    let src = r#"define protocol P as
+initial Ready
+// define state Phantom as
+define state Ready as
+on Stop -> Closed replies StopAck
+end
+define state Closed as
+terminal
+end
+end
+"#;
+    let formatted = format_source(src).expect("comments remain opaque");
+    assert!(formatted.contains("// define state Phantom as"));
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
