@@ -101,14 +101,14 @@ sends OpenFile, ReadFile, CloseFile
 receives OpenResult, ReadResult, CloseResult
 as
 initial Unopened
-define state Unopened as
+state Unopened as
 on OpenFile -> Opened replies OpenResult
 end
-define state Opened as
+state Opened as
 on ReadFile -> Opened replies ReadResult
 on CloseFile -> Closed replies CloseResult
 end
-define state Closed as
+state Closed as
 terminal
 end
 end
@@ -120,11 +120,11 @@ define actor FileServer implements FileSession as end
         "  receives OpenResult, ReadResult, CloseResult",
         "as",
         "  initial Unopened",
-        "  define state Unopened as",
+        "  state Unopened as",
         "    on OpenFile -> Opened replies OpenResult",
-        "  define state Opened as",
+        "  state Opened as",
         "    on ReadFile -> Opened replies ReadResult",
-        "  define state Closed as",
+        "  state Closed as",
         "    terminal",
         "define actor FileServer implements FileSession as end",
     ] {
@@ -138,16 +138,16 @@ define actor FileServer implements FileSession as end
 fn explicit_protocol_state_words_in_comments_do_not_open_frames() {
     let src = r#"define protocol P as
 initial Ready
-// define state Phantom as
-define state Ready as
+// state Phantom as
+state Ready as
 on Stop -> Closed replies StopAck
 end
-define state Closed as
+state Closed as
 terminal
 end
 end
 "#;
     let formatted = format_source(src).expect("comments remain opaque");
-    assert!(formatted.contains("// define state Phantom as"));
+    assert!(formatted.contains("// state Phantom as"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }

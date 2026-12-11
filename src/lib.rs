@@ -1233,14 +1233,8 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         // Protocol state blocks are end-delimited only inside a protocol. A
         // plain actor state field or a call named state must not open a frame.
         let mut protocol_words = structural.split_whitespace();
-        let first = protocol_words.next();
-        let state_word = if first == Some("define") {
-            protocol_words.next()
-        } else {
-            first
-        };
         let state_header = matches!(
-            (state_word, protocol_words.next(), protocol_words.next(), protocol_words.next()),
+            (protocol_words.next(), protocol_words.next(), protocol_words.next(), protocol_words.next()),
             (Some("state"), Some(_name), Some("as"), None)
         );
         let protocol_state = define_stack.last().is_some_and(|f|
