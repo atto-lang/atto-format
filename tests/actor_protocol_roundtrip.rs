@@ -151,3 +151,27 @@ end
     assert!(formatted.contains("// state Phantom as"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }
+
+
+#[test]
+fn canonical_file_session_fixtures_preserve_protocol_declarations() {
+    // Byte-identical sources from atto-platform-conformance #1851.
+    // Includes semantic negatives: formatting must not repair their meaning.
+    let cases = [
+        ("explicit", include_str!("fixtures/actor-protocol-typestate-v1/file-session-static-valid.atto")),
+        ("legacy", include_str!("fixtures/actor-protocol-typestate-v1/file-session-legacy-equivalent.atto")),
+        ("header", include_str!("fixtures/actor-protocol-typestate-v1/file-session-header-mismatch.atto")),
+        ("terminal", include_str!("fixtures/actor-protocol-typestate-v1/file-session-terminal-outgoing.atto")),
+        ("foreign", include_str!("fixtures/actor-protocol-typestate-v1/file-session-foreign-target.atto")),
+    ];
+    fn declaration_tokens(source: &str) -> Vec<&str> {
+        source.split("define actor ").next().expect("protocol prelude")
+            .split_whitespace().collect()
+    }
+    for (name, source) in cases {
+        let formatted = format_source(source).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(declaration_tokens(source), declaration_tokens(&formatted), "{name}: protocol declaration changed");
+        assert_eq!(format_source(&formatted).expect("second format"), formatted, "{name}: idempotence");
+        assert!(is_formatted(&formatted).unwrap(), "{name}");
+    }
+}
