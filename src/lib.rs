@@ -1081,7 +1081,11 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
             && !assignment_lambda_continuation
             && lambda_expr_continuation.is_none()
             && (operator_continuation || starts_with_continuation_operator(structural));
-        let current_indent = indent
+        // A multiline protocol inventory ends in a standalone `as`.
+        // Align it with the declaration without closing the protocol frame.
+        let protocol_header_as = structural.trim() == "as"
+            && define_stack.last().is_some_and(|f| f.kind == DefineKind::Protocol);
+        let current_indent = indent.saturating_sub(usize::from(protocol_header_as))
             + usize::from(lambda_expr_continuation.is_some())
             + usize::from(assignment_lambda_continuation)
             + usize::from(pending_callable_parameter_depth > 0 && !closes_multiline_callable)
@@ -1230,8 +1234,7 @@ fn format_source_impl(source: &str, insert_mtd: bool) -> Result<String, FormatEr
         // plain actor state field or a call named state must not open a frame.
         let mut protocol_words = structural.split_whitespace();
         let state_header = matches!(
-            (protocol_words.next(), protocol_words.next(),
-             protocol_words.next(), protocol_words.next()),
+            (protocol_words.next(), protocol_words.next(), protocol_words.next(), protocol_words.next()),
             (Some("state"), Some(_name), Some("as"), None)
         );
         let protocol_state = define_stack.last().is_some_and(|f|

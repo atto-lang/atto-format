@@ -92,3 +92,86 @@ end
     assert!(formatted.contains("define actor Connection as end"));
     assert_eq!(format_source(&formatted).unwrap(), formatted);
 }
+
+
+#[test]
+fn par_protocol_header_and_explicit_local_states_roundtrip() {
+    let src = r#"define protocol FileSession
+sends OpenFile, ReadFile, CloseFile
+receives OpenResult, ReadResult, CloseResult
+as
+initial Unopened
+state Unopened as
+on OpenFile -> Opened replies OpenResult
+end
+state Opened as
+on ReadFile -> Opened replies ReadResult
+on CloseFile -> Closed replies CloseResult
+end
+state Closed as
+terminal
+end
+end
+define actor FileServer implements FileSession as end
+"#;
+    let formatted = format_source(src).expect("format protocol header and nested states");
+    for line in [
+        "  sends OpenFile, ReadFile, CloseFile",
+        "  receives OpenResult, ReadResult, CloseResult",
+        "as",
+        "  initial Unopened",
+        "  state Unopened as",
+        "    on OpenFile -> Opened replies OpenResult",
+        "  state Opened as",
+        "    on ReadFile -> Opened replies ReadResult",
+        "  state Closed as",
+        "    terminal",
+        "define actor FileServer implements FileSession as end",
+    ] {
+        assert!(formatted.lines().any(|actual| actual == line), "missing {line}: {formatted}");
+    }
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    assert!(is_formatted(&formatted).unwrap());
+}
+
+#[test]
+fn explicit_protocol_state_words_in_comments_do_not_open_frames() {
+    let src = r#"define protocol P as
+initial Ready
+// state Phantom as
+state Ready as
+on Stop -> Closed replies StopAck
+end
+state Closed as
+terminal
+end
+end
+"#;
+    let formatted = format_source(src).expect("comments remain opaque");
+    assert!(formatted.contains("// state Phantom as"));
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+
+#[test]
+fn canonical_file_session_fixtures_preserve_protocol_declarations() {
+    // Byte-identical sources from atto-platform-conformance #1851.
+    // Includes semantic negatives: formatting must not repair their meaning.
+    let cases = [
+        ("explicit", include_str!("fixtures/actor-protocol-typestate-v1/file-session-static-valid.atto")),
+        ("legacy", include_str!("fixtures/actor-protocol-typestate-v1/file-session-legacy-equivalent.atto")),
+        ("header", include_str!("fixtures/actor-protocol-typestate-v1/file-session-header-mismatch.atto")),
+        ("terminal", include_str!("fixtures/actor-protocol-typestate-v1/file-session-terminal-outgoing.atto")),
+        ("foreign", include_str!("fixtures/actor-protocol-typestate-v1/file-session-foreign-target.atto")),
+    ];
+    fn declaration_tokens(source: &str) -> Vec<&str> {
+        source.split("define actor ").next().expect("protocol prelude")
+            .split_whitespace().collect()
+    }
+    for (name, source) in cases {
+        let formatted = format_source(source).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(declaration_tokens(source), declaration_tokens(&formatted), "{name}: protocol declaration changed");
+        assert_eq!(format_source(&formatted).expect("second format"), formatted, "{name}: idempotence");
+        assert!(is_formatted(&formatted).unwrap(), "{name}");
+    }
+}
