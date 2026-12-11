@@ -2134,6 +2134,30 @@ fn canonicalize_export_line(line: &str) -> String {
     out
 }
 
+/// Bounded pilot: only normalize the negative marker on an unambiguous
+/// explicitly introduced named callable. Leave other positions untouched.
+fn canonicalize_negative_suspension_header(line: &str, words: &[WordSpan]) -> Option<String> {
+    let word = |i: usize| &line[words[i].start..words[i].end];
+    let mut i = 0;
+    while i < words.len() && matches!(word(i), "pub" | "private" | "static" | "pure") {
+        if (0..i).any(|j| word(i) == word(j)) { return None; }
+        i += 1;
+    }
+    if i + 2 >= words.len() || !matches!(word(i), "nos" | "nosusp") ||
+        !matches!(word(i + 1), "fnc" | "routine" | "mtd" | "method") ||
+        !plain_word_prefix(line, &words[..=i + 2]) {
+        return None;
+    }
+    let name = &words[i + 2];
+    let tail = line[name.end..].trim_start();
+    if !tail.starts_with('(') && !generic_method_parameter_list(tail) {
+        return None;
+    }
+    let mut out = line.to_owned();
+    out.replace_range(words[i].start..words[i].end, "nos");
+    Some(out)
+}
+
 fn canonicalize_declaration_line(
     line: &str,
     initial: LexState,
@@ -2143,6 +2167,10 @@ fn canonicalize_declaration_line(
     let words = visible_word_spans(line, initial);
     if words.is_empty() {
         return line.to_string();
+    }
+
+    if let Some(colored) = canonicalize_negative_suspension_header(line, &words) {
+        return colored;
     }
 
     if let Some(denotation) = canonicalize_denotation_prefix(line, &words) {
