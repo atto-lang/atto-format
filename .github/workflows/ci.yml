@@ -27,6 +27,8 @@ jobs:
           node --test tests/*.test.mjs
       - name: Run native Rust method spelling regression
         run: cargo test --locked --offline --test method_spelling_forward_port
+      - name: Explicit negative suspension color formatter regression
+        run: cargo test --locked --offline --test nos_color_pilot
       - name: Pipeline match delimiter and idempotence regression
         run: cargo test --locked --offline --lib match_switch::tests::preserves_pipeline_match_outer_delimiters_and_mixed_arm_commas
       - name: Membership match delimiter and idempotence regression
