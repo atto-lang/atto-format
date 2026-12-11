@@ -175,6 +175,7 @@ fn compact_do_loop_headers_trait_compat_order_and_bare_actor_headers() {
     assert!(out.contains("\n  score() => int;\nend"), "{out}");
     assert!(!out.contains("fnc score"), "{out}");
     assert_eq!(out, fmt("pub define trait Scored as\nscore() => int;\nend\n"));
+    assert_eq!(fmt(&out), out);
     let explicit = fmt("pub define trait Scored as\nmtd score() => int;\nend\n");
     assert!(explicit.contains("\n  mtd score() => int;\nend"), "{explicit}");
     let out = fmt("pub actor Echo\nreceive(int m): void {\nself.end();\nreturn;\n}\nend\n");

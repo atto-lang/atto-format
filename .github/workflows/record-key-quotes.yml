@@ -1,0 +1,29 @@
+name: Record key quoting formatter
+on:
+  pull_request:
+    paths:
+      - 'src/record_key_quotes.rs'
+      - 'src/lib.rs'
+      - '.github/workflows/record-key-quotes.yml'
+permissions:
+  contents: read
+jobs:
+  formatter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact source and execute focused formatter
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD HEAD^{tree}
+          cargo test --locked --lib record_key_quotes -- --nocapture | tee /tmp/record-key-quotes.log
+          grep -E '^test result: ok\. 6 passed; 0 failed; 0 ignored;' /tmp/record-key-quotes.log
+      - name: Execute entire formatter test suite
+        run: cargo test --locked
